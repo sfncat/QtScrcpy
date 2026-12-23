@@ -32,6 +32,57 @@ QtScrcpy 可以通过 USB / 网络连接Android设备，并进行显示和控制
 
 ![linux](screenshot/linux-zh.png)
 
+## 本分支新增：CLI / MCP 模式与无线设备管理
+
+在上游 QtScrcpy 基础上，本分支新增：
+
+### CLI 模式（同一二进制，无界面）
+
+```text
+QtScrcpy cli <command> [options]
+
+commands:
+  devices                      列出 adb 设备（serial 与状态）
+  connect <ip[:port]>          连接无线设备
+  install <apk> [serial...]    安装 apk 到设备（不指定 serial 则装到所有设备）
+  fix-port <serial>            修正无线设备端口（先 tcpip 5555，失败再扫描）
+  help                         显示帮助
+
+options:
+  --adb <path>                 覆盖 adb 可执行文件路径
+  --scan-from <port>           fix-port 扫描下界（配合 --scan-to）
+  --scan-to <port>             fix-port 扫描上界
+```
+
+CLI 输出全部走 stdout，可安全重定向/脚本化。
+
+### MCP 模式（stdio JSON-RPC server）
+
+`QtScrcpy mcp` 以 stdio 方式运行 Model Context Protocol 服务器，把设备工具
+（列设备、连接、装 apk、修端口……）暴露给 AI 助手调用。CLI/MCP/GUI 是同一
+二进制的三种互斥运行模式。
+
+### Device Manager 页（无线设备管理）
+
+- **按 IP 添加**：输入 IP（可选填设备名），工具自动完成发现与连接：
+  adb mDNS → 单播 mDNS 查询 → 试 5555 → 扫描 30000-65535（Android 11+
+  无线调试随机端口区间）→ 连接实际端口 → 尽量修回 5555。
+  - 设备弹授权确认框时状态显示"等待确认"而不是连接失败。
+  - 已连接（或正在等授权）的设备 Add 时直接识别，不会重复发现。
+- **设备记忆**：处理过的设备跨启动保留；当前不在线的置灰显示 `(offline)`，
+  选中后点"修端口"可先自动重连救活。
+- **批量安装 APK**：选一个 apk，安装到所有选中设备。
+- 昵称与主窗口设备列表共用（添加时或左侧改名均可），列表项显示
+  `serial (昵称)`。
+
+### 构建
+
+- Windows（MinGW）：`ci/build_win_mingw.sh`
+- Linux（WSL2 Ubuntu）：`ci/build_linux_wsl.sh`（依赖：qtbase5-dev、
+  qtmultimedia5-dev、libqt5x11extras5-dev）；产物在 `output/x64_linux/Release/`，
+  与 Windows 构建输出互不覆盖。
+- 无线 adb 端口发现细节见：[docs/ADB_PORT.md](docs/ADB_PORT.md)
+
 ## 作者开发了更加专业的投屏软件`极限投屏`
 极限投屏功能&特点：
 - 设备投屏&控制：批量投屏、单个控制、批量控制

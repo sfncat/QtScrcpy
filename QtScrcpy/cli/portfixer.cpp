@@ -34,11 +34,46 @@ void PortFixer::fixPort(const QString &serial, int scanFrom, int scanTo)
     m_running = true;
     m_scanFrom = scanFrom;
     m_scanTo = scanTo;
+    tryReconnectThenTcpip();
+}
 
+void PortFixer::tryReconnectThenTcpip()
+{
+    // serial 是 ip:port 形式时先尝试 adb connect：设备只是从 adb 列表掉线
+    // （如手机休眠重启 adbd、PC 重启）时一步就能复活，tcpip 才能继续；
+    // USB serial 或 connect 失败则直接进入 tcpip 步骤
+    QRegularExpression ipExp("([0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}):([0-9]{1,5})");
+    if (!ipExp.match(m_serial).hasMatch()) {
+        tryTcpip5555();
+        return;
+    }
+
+    qInfo() << "PortFixer: reconnect" << m_serial << "first";
+    qsc::AdbProcess *adb = new qsc::AdbProcess(this);
+    connect(adb, &qsc::AdbProcess::adbProcessResult, this, [this, adb](qsc::AdbProcess::ADB_EXEC_RESULT result) {
+        if (qsc::AdbProcess::AER_SUCCESS_START == result) {
+            return;
+        }
+        const QString out = adb->getStdOut();
+        delete adb;
+        if (result == qsc::AdbProcess::AER_SUCCESS_EXEC && isConnectSuccess(out)) {
+            qInfo() << "PortFixer: reconnected" << m_serial;
+        } else {
+            qInfo() << "PortFixer: reconnect failed, continue anyway";
+        }
+        tryTcpip5555();
+    });
+    QStringList args;
+    args << "connect" << m_serial;
+    adb->execute("", args);
+}
+
+void PortFixer::tryTcpip5555()
+{
     // 第一步：尝试固定端口 5555
     qInfo() << "PortFixer: try tcpip 5555 on" << m_serial;
     qsc::AdbProcess *adb = new qsc::AdbProcess(this);
-    connect(adb, &qsc::AdbProcess::adbProcessResult, this, [this, adb, scanFrom, scanTo](qsc::AdbProcess::ADB_EXEC_RESULT result) {
+    connect(adb, &qsc::AdbProcess::adbProcessResult, this, [this, adb](qsc::AdbProcess::ADB_EXEC_RESULT result) {
         // adbProcessResult 会发两次：started(AER_SUCCESS_START) 与 finished(SUCCESS_EXEC/ERROR_*)，
         // 只有非 START 的结果才是命令结束信号
         if (qsc::AdbProcess::AER_SUCCESS_START == result) {
@@ -71,10 +106,10 @@ void PortFixer::fixPort(const QString &serial, int scanFrom, int scanTo)
 
         m_candidates.clear();
         m_candidates << currentPort; // 当前实际端口优先
-        if (scanFrom > 0 && scanTo >= scanFrom) {
+        if (m_scanFrom > 0 && m_scanTo >= m_scanFrom) {
             // 上界封顶 65535，避免无效端口长时间串行探测
-            const int scanToCapped = qMin(scanTo, 65535);
-            for (int port = scanFrom; port <= scanToCapped; ++port) {
+            const int scanToCapped = qMin(m_scanTo, 65535);
+            for (int port = m_scanFrom; port <= scanToCapped; ++port) {
                 const QString portStr = QString::number(port);
                 if (portStr != currentPort && !m_candidates.contains(portStr)) {
                     m_candidates << portStr;

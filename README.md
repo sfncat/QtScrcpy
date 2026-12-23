@@ -32,6 +32,61 @@ It focuses on:
 
 ![linux](screenshot/linux-en.png)
 
+## This fork: CLI / MCP modes & wireless device management
+
+Built on upstream QtScrcpy, this fork adds:
+
+### CLI mode (same binary, headless)
+
+```text
+QtScrcpy cli <command> [options]
+
+commands:
+  devices                      list adb devices (serial and state)
+  connect <ip[:port]>          connect a wireless device
+  install <apk> [serial...]    install apk to devices (all if no serial)
+  fix-port <serial>            fix wireless device port (tcpip 5555, then scan)
+  help                         show this help
+
+options:
+  --adb <path>                 override adb executable path
+  --scan-from <port>           fix-port scan lower bound (with --scan-to)
+  --scan-to <port>             fix-port scan upper bound
+```
+
+All CLI output goes to stdout and is safe to redirect/script.
+
+### MCP mode (stdio JSON-RPC server)
+
+`QtScrcpy mcp` runs a Model Context Protocol server over stdio, exposing device
+tools (list devices, connect, install apk, fix port...) so AI assistants can
+drive them. CLI/MCP/GUI are mutually exclusive modes of one binary.
+
+### Device Manager tab (wireless device management)
+
+- **Add by IP**: enter an IP (optionally a device name) and the tool finds the
+  device automatically: adb mDNS → unicast mDNS query → try port 5555 →
+  scan 30000-65535 (Android 11+ random wireless-debugging port range) →
+  connect the real port → fix it back to 5555 when possible.
+  - While the device shows an authorization prompt, the status shows
+    "waiting for authorization" instead of a failure.
+  - Devices already connected (or pending authorization) are recognized on
+    Add and not re-discovered.
+- **Remembered devices**: processed devices persist across restarts; offline
+  ones are shown grayed with `(offline)` and can be revived via
+  "Fix port of selected device" (it reconnects first).
+- **Batch APK install**: pick one apk, install to all selected devices.
+- Nicknames are shared with the main window device list (rename there or at
+  add time), and list entries show `serial (nickname)`.
+
+### Build
+
+- Windows (MinGW): `ci/build_win_mingw.sh`
+- Linux (WSL2 Ubuntu): `ci/build_linux_wsl.sh` (deps: qtbase5-dev,
+  qtmultimedia5-dev, libqt5x11extras5-dev); output lands in
+  `output/x64_linux/Release/` so it never collides with the Windows build.
+- Wireless adb port discovery details: [docs/ADB_PORT.md](docs/ADB_PORT.md)
+
 ## The author has developed a more professional screen casting software called `QuickMirror`
 QuickMirror function&features:
 - Equipment screen casting&control: batch screen casting, individual control, batch control

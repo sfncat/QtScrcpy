@@ -131,10 +131,15 @@
 #define IP_HISTORY_DEF ""
 #define IP_HISTORY_MAX 10
 
-// Port history  
+// Port history
 #define PORT_HISTORY_KEY "PortHistory"
 #define PORT_HISTORY_DEF ""
 #define PORT_HISTORY_MAX 10
+
+// 处理过的无线设备（Device Manager 列表跨启动记忆）
+#define WIRELESS_REMEMBER_KEY "RememberedWirelessDevices"
+#define WIRELESS_REMEMBER_DEF ""
+#define WIRELESS_REMEMBER_MAX 50
 
 QString Config::s_configPath = "";
 
@@ -557,4 +562,23 @@ void Config::clearPortHistory()
 {
     m_userData->remove(PORT_HISTORY_KEY);
     m_userData->sync();
+}
+
+void Config::rememberWirelessDevice(const QString &serial)
+{
+    QStringList list = getRememberedWirelessDevices();
+    list.removeAll(serial);
+    list.prepend(serial);
+    while (list.size() > WIRELESS_REMEMBER_MAX) {
+        list.removeLast();
+    }
+    m_userData->setValue(WIRELESS_REMEMBER_KEY, list);
+    m_userData->sync();
+}
+
+QStringList Config::getRememberedWirelessDevices()
+{
+    QStringList list = m_userData->value(WIRELESS_REMEMBER_KEY, WIRELESS_REMEMBER_DEF).toStringList();
+    list.removeAll("");
+    return list;
 }

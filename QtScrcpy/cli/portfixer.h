@@ -40,6 +40,8 @@ signals:
     void finished(bool success, const QString &message);
 
 private:
+    void tryReconnectThenTcpip();
+    void tryTcpip5555();
     void tryNextCandidate();
     void fail(const QString &message);
     void succeed(const QString &message);

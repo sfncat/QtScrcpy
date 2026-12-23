@@ -90,8 +90,12 @@ public:
 
     // Port history methods
     void savePortHistory(const QString &port);
-    QStringList getPortHistory(); 
+    QStringList getPortHistory();
     void clearPortHistory();
+
+    // 处理过的无线设备记忆（重启后 Device Manager 列表不空，不在线的置灰显示）
+    void rememberWirelessDevice(const QString &serial);
+    QStringList getRememberedWirelessDevices();
 
 private:
     explicit Config(QObject *parent = nullptr);

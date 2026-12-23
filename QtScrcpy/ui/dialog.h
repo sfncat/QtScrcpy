@@ -98,7 +98,8 @@ private slots:
     /// 逐台修正选中设备的端口（队列驱动，多选时每台都会被修正）
     void fixNextDevicePort();
 
-    // 手动添加设备的多步流程（优先级：adb mDNS → 单播 mDNS → 5555 → 端口扫描）
+    // 手动添加设备的多步流程（优先级：已连接检查 → adb mDNS → 单播 mDNS → 5555 → 端口扫描）
+    void addDeviceStep_checkConnected(const QString &ip);
     void addDeviceStep0_mdnsDiscover(const QString &ip);
     void addDeviceStep0b_unicastMdns(const QString &ip);
     void addDeviceStep1_tryConnect5555(const QString &ip);
@@ -106,6 +107,16 @@ private slots:
     void addDeviceStep3_connectFoundPort(const QString &ip, quint16 port);
     void addDeviceStep4_fixPort5555(const QString &ip, quint16 foundPort);
     void finishAddDevice(const QString &, quint16, const QString &, bool);
+    /// adb connect 挂起超过 5s 视为设备在等用户点授权确认，把状态切到"等待确认"
+    void startConnectConfirmWatch(qsc::AdbProcess *adb, const QString &addr);
+    /// 状态行统一出口（消息 + 颜色）
+    void setAddDeviceStatus(const QString &msg, const QString &color);
+    /// 无线设备列表去重添加（同一 serial 只保留一条）；offline 为 true 时置灰标注 (offline)
+    void addWirelessDeviceToList(const QString &addr, bool offline = false);
+    /// 无线设备的列表显示文本（serial + 自定义昵称后缀 + offline 标注）
+    QString wirelessDisplayText(const QString &serial, bool offline = false);
+    /// 把本次 Add 流程填写的设备名存为该 serial 的昵称并清空输入框（仅成功路径调用）
+    void applyAddDeviceNickname(const QString &serial);
 
 private:
     bool checkAdbRun();
@@ -177,6 +188,7 @@ private:
     QListWidget *m_wirelessDeviceList = nullptr;
     QPushButton *m_refreshWirelessDevicesBtn = nullptr;
     QLineEdit *m_addDeviceIpEdit = nullptr;
+    QLineEdit *m_addDeviceNameEdit = nullptr;
     QPushButton *m_addDeviceBtn = nullptr;
     QLabel *m_addDeviceStatusLabel = nullptr;
     QPushButton *m_fixSelectedDevicePortBtn = nullptr;
@@ -191,7 +203,11 @@ private:
 
     // 手动添加设备流程状态
     QString m_addDeviceIp;
-    QString m_scanIp;
+    /// 本次 Add 流程要应用的设备名（连接成功后存为昵称）
+    QString m_addDeviceNickname;
+    /// on_serialBox_currentIndexChanged 上次加载昵称的 serial（相同则跳过重载，
+    /// 防止列表重建连发信号覆盖用户正在输入的设备名）
+    QString m_lastNickLoadedSerial;    QString m_scanIp;
 };
 
 #endif // DIALOG_H

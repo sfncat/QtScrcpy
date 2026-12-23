@@ -44,9 +44,10 @@ cat > "$BUILD/QtScrcpy/res/QtScrcpy_pp.rc" <<EOF
 EOF
 
 # build.make 的 windres 命令行改为编译包装 rc，并移除 $(RC_DEFINES)
-# 注意：makefile 里是反斜杠路径 D:\workgit\QtScrcpy\QtScrcpy\res\QtScrcpy.rc，
-# sed 替换时必须连路径前缀一起换成 build_win2 下的位置
-sed -i "/windres/s|QtScrcpy\\\\res\\\\QtScrcpy\\.rc|$BUILD/QtScrcpy/res/QtScrcpy_pp.rc|g; /windres/s|\\\$(RC_DEFINES) ||g" \
+# 注意：必须替换完整绝对路径（正反斜杠都兼容），只替换尾段会把前缀
+# D:\workgit\QtScrcpy\ 和替换结果拼成翻倍路径；替换成相对命令行 cd
+# 目录（build_win2\QtScrcpy）的路径 res/QtScrcpy_pp.rc
+sed -i "/windres/s|D:[/\\\\]workgit[/\\\\]QtScrcpy[/\\\\]QtScrcpy[/\\\\]res[/\\\\]QtScrcpy\\.rc|res/QtScrcpy_pp.rc|g; /windres/s|\\\$(RC_DEFINES) ||g" \
     "$BUILD/QtScrcpy/CMakeFiles/QtScrcpy.dir/build.make"
 
 # windres 按 CWD 解析 rc 里的相对资源路径（QtScrcpy.ico），

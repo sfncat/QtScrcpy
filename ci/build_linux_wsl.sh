@@ -17,7 +17,9 @@ g++ --version | head -1
 qmake --version | head -2
 
 echo "== [3/4] CMake 配置 =="
-cmake -S "$REPO" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release
+# QC_CPU_ARCH=x64_linux：与 Windows 构建分开输出目录，避免共享 output/ 时
+# 互相覆盖 libQtScrcpyCore.a（静态库不分平台名，被另一平台覆盖后链接必失败）
+cmake -S "$REPO" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DQC_CPU_ARCH=x64_linux
 
 echo "== [4/4] 构建 QtScrcpy =="
 cmake --build "$BUILD" --target QtScrcpy -j"$(nproc)"

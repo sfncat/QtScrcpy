@@ -21,10 +21,14 @@ message(STATUS "[${PROJECT_NAME}] Project ${PROJECT_NAME} ${PROJECT_VERSION}")
 # QC define
 
 # check arch
-if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-    set(QC_CPU_ARCH x64)
-else()
-    set(QC_CPU_ARCH x86)
+# 外部可用 -DQC_CPU_ARCH= 覆盖（如 WSL/Linux 构建用 x64_linux，
+# 避免与 Windows 构建共享 output 目录时互相覆盖静态库）
+if(NOT QC_CPU_ARCH)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(QC_CPU_ARCH x64)
+    else()
+        set(QC_CPU_ARCH x86)
+    endif()
 endif()
 
 # MacOS

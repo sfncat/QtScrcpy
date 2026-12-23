@@ -11,6 +11,36 @@
 
 #include "../QtScrcpyCore/include/adbprocess.h"
 
+#ifdef Q_OS_WIN32
+#include <windows.h>
+#endif
+
+// GUI 子系统程序里 qInfo 默认不接 stdout（走 OutputDebugString），CLI 输出
+// 会被丢掉。自装消息处理器把所有日志写到 stdout 并立即 flush——重定向到
+// 文件/管道、cmd 直接运行两种场景都可达，且与 Linux 行为一致。
+static void cliMessageHandler(QtMsgType, const QMessageLogContext &, const QString &msg)
+{
+    const QByteArray line = msg.toLocal8Bit() + '\n';
+    fwrite(line.constData(), 1, line.size(), stdout);
+    fflush(stdout);
+}
+
+// 直接在 cmd/PowerShell 里运行时，GUI 程序没有继承控制台的 stdout 句柄，
+// 写 stdout 看不见；接管父进程控制台后输出可见。stdout 已被重定向到
+// 文件/管道时不动它（AttachConsole 的 CONOUT$ 反而会抢走输出）。
+#ifdef Q_OS_WIN32
+static void setupCliConsole()
+{
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    const DWORD fileType = (h && h != INVALID_HANDLE_VALUE) ? GetFileType(h) : FILE_TYPE_UNKNOWN;
+    const bool redirected = (fileType == FILE_TYPE_DISK || fileType == FILE_TYPE_PIPE);
+    if (!redirected && AttachConsole(ATTACH_PARENT_PROCESS)) {
+        freopen("CONOUT$", "w", stdout);
+        freopen("CONOUT$", "w", stderr);
+    }
+}
+#endif
+
 CliEngine::CliEngine(QObject *parent)
     : QObject(parent)
 {
@@ -292,6 +322,11 @@ QVector<QPair<QString, QString> > CliEngine::parseDevices(const QString &out) co
 
 int runCli(int argc, char *argv[])
 {
+#ifdef Q_OS_WIN32
+    setupCliConsole();
+#endif
+    qInstallMessageHandler(cliMessageHandler);
+
     // Config/QSettings 依赖 organization/app name，先设置再取单例
     QCoreApplication::setOrganizationName("QtScrcpy");
     QCoreApplication::setApplicationName("QtScrcpy");

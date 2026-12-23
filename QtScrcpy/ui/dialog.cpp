@@ -163,11 +163,35 @@ Dialog::Dialog(QWidget *parent) : QWidget(parent), ui(new Ui::Widget)
             //log = m_adb.getStdOut();
             if (args.contains("devices")) {
                 QStringList devices = m_adb.getDevicesSerialFromStdOut();
+                // 设备列表与当前一致时不动 UI：5s 自动刷新反复 clear 重建会触发
+                // currentIndexChanged 重载昵称，把用户正在输入的设备名覆盖掉
+                if (ui->serialBox->count() == devices.size()) {
+                    bool same = true;
+                    for (int i = 0; i < devices.size(); ++i) {
+                        if (ui->serialBox->itemText(i) != devices.at(i)) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if (same) {
+                        return;
+                    }
+                }
+                // clear 重建后 currentIndex 会归零（表现为"选哪个都跳回第一个"），
+                // 重建时保留用户当前选择
+                const QString curSerial = ui->serialBox->currentText().trimmed();
                 ui->serialBox->clear();
                 ui->connectedPhoneList->clear();
-                for (auto &item : devices) {
-                    ui->serialBox->addItem(item);
-                    ui->connectedPhoneList->addItem(Config::getInstance().getNickName(item) + "-" + item);
+                int restoreIndex = -1;
+                for (int i = 0; i < devices.size(); ++i) {
+                    ui->serialBox->addItem(devices.at(i));
+                    ui->connectedPhoneList->addItem(Config::getInstance().getNickName(devices.at(i)) + "-" + devices.at(i));
+                    if (restoreIndex < 0 && !curSerial.isEmpty() && devices.at(i) == curSerial) {
+                        restoreIndex = i;
+                    }
+                }
+                if (restoreIndex >= 0) {
+                    ui->serialBox->setCurrentIndex(restoreIndex);
                 }
             } else if (args.contains("show") && args.contains("wlan0")) {
                 QString ip = m_adb.getDeviceIPFromStdOut();
@@ -224,15 +248,25 @@ Dialog::Dialog(QWidget *parent) : QWidget(parent), ui(new Ui::Widget)
     connect(&DeviceManager::instance(), &DeviceManager::wirelessDevicesEnumerated,
             this, [this](const QStringList &devices) {
                 m_wirelessDeviceList->clear();
+                QStringList online;
                 for (const QString &serial : devices) {
-                    m_wirelessDeviceList->addItem(serial);
+                    addWirelessDeviceToList(serial);
+                    online << serial;
+                }
+                // 记忆里处理过但本次不在线的设备置灰追加，重启/刷新后列表不空
+                const QStringList remembered = Config::getInstance().getRememberedWirelessDevices();
+                for (const QString &serial : remembered) {
+                    if (!online.contains(serial)) {
+                        addWirelessDeviceToList(serial, true);
+                    }
                 }
                 m_fixSelectedDevicePortBtn->setEnabled(m_wirelessDeviceList->count() > 0);
                 m_batchInstallBtn->setEnabled(m_wirelessDeviceList->count() > 0);
-                if (devices.isEmpty()) {
+                if (m_wirelessDeviceList->count() == 0) {
                     m_installStatusLabel->setText(tr("no wireless device"));
                 }
-                outLog(QString("wireless devices: %1").arg(devices.size()), false);
+                outLog(QString("wireless devices: %1 online, %2 remembered")
+                           .arg(devices.size()).arg(remembered.size()), false);
             });
     connect(&DeviceManager::instance(), &DeviceManager::devicePortResolved,
             this, [this](const QString &serial, quint16 port) {
@@ -251,6 +285,15 @@ Dialog::Dialog(QWidget *parent) : QWidget(parent), ui(new Ui::Widget)
             this, [this]() {
                 outLog(tr("all wireless devices processed"), false);
             });
+
+    // 启动时先显示记忆里处理过的无线设备（置灰，当前在线与否未知），
+    // 点 Refresh 或 Add 后列表会更新为真实状态
+    const QStringList rememberedAtStart = Config::getInstance().getRememberedWirelessDevices();
+    for (const QString &serial : rememberedAtStart) {
+        addWirelessDeviceToList(serial, true);
+    }
+    m_fixSelectedDevicePortBtn->setEnabled(m_wirelessDeviceList->count() > 0);
+    m_batchInstallBtn->setEnabled(m_wirelessDeviceList->count() > 0);
 
     // 批量安装：BathInstaller 并发执行 adb install，进度条 + 状态标签实时刷新
     m_batchInstaller = new BatchInstaller(this);
@@ -437,14 +480,19 @@ void Dialog::initUI()
     auto *wirelessGroup = new QGroupBox(tr("Wireless devices"), deviceManagePage);
     auto *wirelessLayout = new QVBoxLayout(wirelessGroup);
 
-    // 手动添加设备行：输入 IP（可带端口），点 Add 执行 adb connect
+    // 手动添加设备行：输入 IP（可带端口）+ 可选设备名，点 Add 执行 adb connect
+    // 连接成功后设备名自动存为昵称（与左侧窗口共用 Config 昵称）
     auto *addDeviceRow = new QHBoxLayout();
     m_addDeviceIpEdit = new QLineEdit(wirelessGroup);
     m_addDeviceIpEdit->setPlaceholderText(tr("Device IP (e.g. 192.168.1.100)"));
+    m_addDeviceNameEdit = new QLineEdit(wirelessGroup);
+    m_addDeviceNameEdit->setPlaceholderText(tr("Name (optional)"));
     m_addDeviceBtn = new QPushButton(tr("Add"), wirelessGroup);
-    addDeviceRow->addWidget(m_addDeviceIpEdit, 1);
+    addDeviceRow->addWidget(m_addDeviceIpEdit, 2);
+    addDeviceRow->addWidget(m_addDeviceNameEdit, 1);
     addDeviceRow->addWidget(m_addDeviceBtn);
     connect(m_addDeviceIpEdit, &QLineEdit::returnPressed, m_addDeviceBtn, &QPushButton::click);
+    connect(m_addDeviceNameEdit, &QLineEdit::returnPressed, m_addDeviceBtn, &QPushButton::click);
     wirelessLayout->addLayout(addDeviceRow);
     m_addDeviceStatusLabel = new QLabel(wirelessGroup);
     m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
@@ -1650,10 +1698,26 @@ void Dialog::on_connectedPhoneList_itemDoubleClicked(QListWidgetItem *item)
 void Dialog::on_updateNameBtn_clicked()
 {
     if (ui->serialBox->count() != 0) {
-        if (ui->userNameEdt->text().isEmpty()) {
-            Config::getInstance().setNickName(ui->serialBox->currentText(), "Phone");
-        } else {
-            Config::getInstance().setNickName(ui->serialBox->currentText(), ui->userNameEdt->text());
+        const QString serial = ui->serialBox->currentText().trimmed();
+        const QString name = ui->userNameEdt->text().trimmed();
+        Config::getInstance().setNickName(serial, name.isEmpty() ? QStringLiteral("Phone") : name);
+
+        // 设备列表没变时自动刷新会跳过重建（避免打断输入），改名后需要原地更新显示
+        const QString display = Config::getInstance().getNickName(serial) + "-" + serial;
+        for (int i = 0; i < ui->connectedPhoneList->count(); ++i) {
+            QListWidgetItem *item = ui->connectedPhoneList->item(i);
+            if (item->text().endsWith("-" + serial)) {
+                item->setText(display);
+                break;
+            }
+        }
+        for (int i = 0; i < m_wirelessDeviceList->count(); ++i) {
+            QListWidgetItem *item = m_wirelessDeviceList->item(i);
+            if (item->text().split(' ').first() == serial) {
+                const bool offline = item->text().endsWith(" (offline)");
+                item->setText(wirelessDisplayText(serial, offline));
+                break;
+            }
         }
 
         on_updateDevice_clicked();
@@ -1682,11 +1746,63 @@ void Dialog::on_addDeviceBtn_clicked()
     }
 
     m_addDeviceIp = ip;
+    m_addDeviceNickname = m_addDeviceNameEdit->text().trimmed();
     m_addDeviceBtn->setEnabled(false);
-    m_addDeviceStatusLabel->setText(tr("Discovering via mDNS..."));
-    m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
-    outLog(QString("add device %1: trying mDNS...").arg(ip), false);
-    addDeviceStep0_mdnsDiscover(ip);
+    setAddDeviceStatus(tr("Checking current connections..."), QStringLiteral("gray"));
+    addDeviceStep_checkConnected(ip);
+}
+
+void Dialog::addDeviceStep_checkConnected(const QString &ip)
+{
+    // 设备其实已经连上（device 态）或正等确认（unauthorized 态）时直接给结论，
+    // 不再重复 mDNS/扫描去"不停连"
+    auto *adb = new qsc::AdbProcess(this);
+    connect(adb, &qsc::AdbProcess::adbProcessResult, this,
+            [this, adb, ip](qsc::AdbProcess::ADB_EXEC_RESULT result) {
+        if (result == qsc::AdbProcess::AER_SUCCESS_START) {
+            return; // START is the process-started signal, not the command result
+        }
+        if (result == qsc::AdbProcess::AER_SUCCESS_EXEC) {
+            const QString out = adb->getStdOut();
+            adb->deleteLater();
+            const QString escaped = QRegularExpression::escape(ip);
+            // unauthorized = 授权框还挂在设备屏幕上
+            QRegularExpression unauthorizedReg(
+                QString("(%1):(\\d+)\\s+unauthorized").arg(escaped), QRegularExpression::CaseInsensitiveOption);
+            QRegularExpressionMatch match = unauthorizedReg.match(out);
+            if (match.hasMatch()) {
+                const QString addr = QString("%1:%2").arg(ip, match.captured(2));
+                setAddDeviceStatus(tr("Waiting for authorization on %1, please confirm on the device").arg(addr),
+                                   QStringLiteral("orange"));
+                m_addDeviceBtn->setEnabled(true);
+                return;
+            }
+            QRegularExpression connectedReg(
+                QString("(%1):(\\d+)\\s+device\\b").arg(escaped), QRegularExpression::CaseInsensitiveOption);
+            match = connectedReg.match(out);
+            if (match.hasMatch()) {
+                const QString addr = QString("%1:%2").arg(ip, match.captured(2));
+                applyAddDeviceNickname(addr);
+                addWirelessDeviceToList(addr);
+                m_fixSelectedDevicePortBtn->setEnabled(true);
+                m_batchInstallBtn->setEnabled(true);
+                setAddDeviceStatus(tr("Already connected: %1").arg(addr), QStringLiteral("green"));
+                outLog(QString("device already connected: %1").arg(addr), false);
+                m_addDeviceIpEdit->clear();
+                m_addDeviceBtn->setEnabled(true);
+                return;
+            }
+        } else {
+            adb->deleteLater();
+        }
+        // 没有已连接的该 IP 设备，走正常发现流程
+        outLog(QString("add device %1: trying mDNS...").arg(ip), false);
+        addDeviceStep0_mdnsDiscover(ip);
+    });
+
+    QStringList args;
+    args << "devices";
+    adb->execute("", args);
 }
 
 // ---- 单播 mDNS 查询 QThread ----
@@ -1933,7 +2049,7 @@ void Dialog::addDeviceStep0_mdnsDiscover(const QString &ip)
                     QRegularExpressionMatch match = reg.match(line);
                     if (match.hasMatch()) {
                         quint16 port = match.captured(2).toUShort();
-                        m_addDeviceStatusLabel->setText(tr("mDNS found port %1, connecting...").arg(port));
+                        setAddDeviceStatus(tr("mDNS found port %1, connecting...").arg(port), QStringLiteral("gray"));
                         addDeviceStep3_connectFoundPort(ip, port);
                         return;
                     }
@@ -1941,8 +2057,7 @@ void Dialog::addDeviceStep0_mdnsDiscover(const QString &ip)
             }
         }
         // adb mDNS 没找到，试单播 mDNS 查询（不依赖 adb 的 mDNS 守护进程）
-        m_addDeviceStatusLabel->setText(tr("adb mDNS empty, trying unicast mDNS..."));
-        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+        setAddDeviceStatus(tr("adb mDNS empty, trying unicast mDNS..."), QStringLiteral("gray"));
         addDeviceStep0b_unicastMdns(ip);
     });
 
@@ -1961,13 +2076,12 @@ void Dialog::addDeviceStep0b_unicastMdns(const QString &ip)
         const quint16 port = worker->foundPort();
         worker->deleteLater();
         if (port != 0) {
-            m_addDeviceStatusLabel->setText(tr("mDNS found port %1, connecting...").arg(port));
+            setAddDeviceStatus(tr("mDNS found port %1, connecting...").arg(port), QStringLiteral("gray"));
             addDeviceStep3_connectFoundPort(ip, port);
             return;
         }
         // 单播 mDNS 也没响应，试 5555
-        m_addDeviceStatusLabel->setText(tr("mDNS not found, trying port 5555..."));
-        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+        setAddDeviceStatus(tr("mDNS not found, trying port 5555..."), QStringLiteral("gray"));
         addDeviceStep1_tryConnect5555(ip);
     });
     worker->start();
@@ -1988,11 +2102,11 @@ void Dialog::addDeviceStep1_tryConnect5555(const QString &ip)
             if (out.contains("connected to", Qt::CaseInsensitive)
                     || out.contains("already connected", Qt::CaseInsensitive)) {
                 adb->deleteLater();
-                m_wirelessDeviceList->addItem(ip + ":5555");
+                applyAddDeviceNickname(ip + ":5555");
+                addWirelessDeviceToList(ip + ":5555");
                 m_fixSelectedDevicePortBtn->setEnabled(true);
                 m_batchInstallBtn->setEnabled(true);
-                m_addDeviceStatusLabel->setText(tr("Connected: %1:5555").arg(ip));
-                m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: green; font-size: 11px;"));
+                setAddDeviceStatus(tr("Connected: %1:5555").arg(ip), QStringLiteral("green"));
                 outLog(QString("device added: %1:5555").arg(ip), false);
                 m_addDeviceIpEdit->clear();
                 m_addDeviceBtn->setEnabled(true);
@@ -2001,37 +2115,35 @@ void Dialog::addDeviceStep1_tryConnect5555(const QString &ip)
         }
         adb->deleteLater();
         // 5555 不通，扫描高位端口
-        m_addDeviceStatusLabel->setText(tr("Port 5555 not open, scanning 30000-65535..."));
-        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+        setAddDeviceStatus(tr("Port 5555 not open, scanning 30000-65535..."), QStringLiteral("gray"));
         addDeviceStep2_scanPort(ip);
     });
 
     QStringList args;
     args << "connect" << (ip + ":5555");
     adb->execute("", args);
+    startConnectConfirmWatch(adb, ip + ":5555");
 }
 
 
 void Dialog::addDeviceStep2_scanPort(const QString &ip, int resumeFrom)
 {
     const int fromPort = resumeFrom > 0 ? resumeFrom : 30000;
-    m_addDeviceStatusLabel->setText(tr("Scanning ports on %1...").arg(ip));
-    m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+    setAddDeviceStatus(tr("Scanning ports on %1...").arg(ip), QStringLiteral("gray"));
     outLog(QString("add device %1: scanning %2-65535...").arg(ip).arg(fromPort), false);
 
     auto *scanner = new PortScanner(ip, fromPort, 65535, this);
     connect(scanner, &PortScanner::scanProgress, this,
             [this](int tried, int total) {
                 if (tried > 0 && tried % 2000 == 0) {
-                    m_addDeviceStatusLabel->setText(tr("Scanning... %1/%2").arg(tried).arg(total));
+                    setAddDeviceStatus(tr("Scanning... %1/%2").arg(tried).arg(total), QStringLiteral("gray"));
                 }
             });
     connect(scanner, &PortScanner::finished, this, [this, scanner, ip, fromPort]() {
         quint16 port = scanner->foundPort();
         scanner->deleteLater();
         if (port == 0) {
-            m_addDeviceStatusLabel->setText(tr("No open port found on %1").arg(ip));
-            m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: red; font-size: 11px;"));
+            setAddDeviceStatus(tr("No open port found on %1").arg(ip), QStringLiteral("red"));
             outLog(QString("no open port found on %1").arg(ip), false);
             m_addDeviceBtn->setEnabled(true);
             return;
@@ -2056,9 +2168,8 @@ void Dialog::addDeviceStep3_connectFoundPort(const QString &ip, quint16 port)
                     || out.contains("already connected", Qt::CaseInsensitive)) {
                 adb->deleteLater();
                 // 连接成功，尝试改回 5555
-                QString serial = QString("%1:%2").arg(ip).arg(port);
-                m_addDeviceStatusLabel->setText(tr("Connected on %1, fixing to 5555...").arg(serial));
-                m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+                const QString serial = QString("%1:%2").arg(ip).arg(port);
+                setAddDeviceStatus(tr("Connected on %1, fixing to 5555...").arg(serial), QStringLiteral("gray"));
                 addDeviceStep4_fixPort5555(ip, port);
                 return;
             }
@@ -2075,11 +2186,14 @@ void Dialog::addDeviceStep3_connectFoundPort(const QString &ip, quint16 port)
             disconnectAdb->execute("", discArgs);
             return;
         }
+        // 失败原因：adb 有时把详情发 stdout 而不是 stderr
+        QString err = adb->getErrorOut().trimmed();
+        if (err.isEmpty()) {
+            err = adb->getStdOut().trimmed();
+        }
         adb->deleteLater();
-        const QString err = adb->getErrorOut().trimmed();
-        m_addDeviceStatusLabel->setText(tr("Connect to port %1 failed: %2").arg(port).arg(
-            err.isEmpty() ? QStringLiteral("unknown") : err));
-        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: red; font-size: 11px;"));
+        setAddDeviceStatus(tr("Connect to port %1 failed: %2").arg(port).arg(
+            err.isEmpty() ? QStringLiteral("unknown") : err), QStringLiteral("red"));
         outLog(QString("connect to %1:%2 failed").arg(ip).arg(port), false);
         m_addDeviceBtn->setEnabled(true);
     });
@@ -2087,6 +2201,8 @@ void Dialog::addDeviceStep3_connectFoundPort(const QString &ip, quint16 port)
     QStringList args;
     args << "connect" << QString("%1:%2").arg(ip).arg(port);
     adb->execute("", args);
+    // 首次连接设备会弹授权框等用户点确认，adb connect 进程挂着就切"等待确认"提示
+    startConnectConfirmWatch(adb, QString("%1:%2").arg(ip).arg(port));
 }
 
 void Dialog::addDeviceStep4_fixPort5555(const QString &ip, quint16 foundPort)
@@ -2101,11 +2217,11 @@ void Dialog::addDeviceStep4_fixPort5555(const QString &ip, quint16 foundPort)
         adb->deleteLater();
         if (result != qsc::AdbProcess::AER_SUCCESS_EXEC) {
             // tcpip 5555 失败，但已连上 foundPort，照样加入列表
-            m_wirelessDeviceList->addItem(serial);
+            applyAddDeviceNickname(serial);
+            addWirelessDeviceToList(serial);
             m_fixSelectedDevicePortBtn->setEnabled(true);
             m_batchInstallBtn->setEnabled(true);
-            m_addDeviceStatusLabel->setText(tr("Connected: %1 (could not fix to 5555)").arg(serial));
-            m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: orange; font-size: 11px;"));
+            setAddDeviceStatus(tr("Connected: %1 (could not fix to 5555)").arg(serial), QStringLiteral("orange"));
             outLog(QString("device added: %1 (tcpip 5555 failed)").arg(serial), false);
             m_addDeviceIpEdit->clear();
             m_addDeviceBtn->setEnabled(true);
@@ -2113,8 +2229,7 @@ void Dialog::addDeviceStep4_fixPort5555(const QString &ip, quint16 foundPort)
         }
 
         // tcpip 5555 成功：断开旧端口，连 5555
-        m_addDeviceStatusLabel->setText(tr("Port fixed, connecting to 5555..."));
-        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+        setAddDeviceStatus(tr("Port fixed, connecting to 5555..."), QStringLiteral("gray"));
         auto *adb2 = new qsc::AdbProcess(this);
         connect(adb2, &qsc::AdbProcess::adbProcessResult, this,
                 [this, adb2, ip, foundPort, serial](qsc::AdbProcess::ADB_EXEC_RESULT r2) {
@@ -2144,6 +2259,8 @@ void Dialog::addDeviceStep4_fixPort5555(const QString &ip, quint16 foundPort)
             QStringList args3;
             args3 << "connect" << (ip + ":5555");
             adb3->execute("", args3);
+            // 5555 是旧式 tcpip 模式，首次连接弹的是 RSA USB 调试授权框，同样要等用户确认
+            startConnectConfirmWatch(adb3, ip + ":5555");
         });
         QStringList args2;
         args2 << "disconnect" << serial;
@@ -2157,20 +2274,99 @@ void Dialog::addDeviceStep4_fixPort5555(const QString &ip, quint16 foundPort)
 
 void Dialog::finishAddDevice(const QString &, quint16 foundPort, const QString &finalAddr, bool fixedTo5555)
 {
-    m_wirelessDeviceList->addItem(finalAddr);
+    if (fixedTo5555) {
+        // 同一物理设备固定到 5555 后，清掉列表里同 IP 的其它临时端口条目
+        const QString prefix = finalAddr.section(':', 0, 0) + ":";
+        for (int i = m_wirelessDeviceList->count() - 1; i >= 0; --i) {
+            const QString existing = m_wirelessDeviceList->item(i)->text().split(' ').first();
+            if (existing != finalAddr && existing.startsWith(prefix)) {
+                delete m_wirelessDeviceList->takeItem(i);
+            }
+        }
+    }
+    applyAddDeviceNickname(finalAddr);
+    addWirelessDeviceToList(finalAddr);
     m_fixSelectedDevicePortBtn->setEnabled(true);
     m_batchInstallBtn->setEnabled(true);
     if (fixedTo5555) {
-        m_addDeviceStatusLabel->setText(tr("Connected: %1 (was %2)").arg(finalAddr).arg(foundPort));
-        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: green; font-size: 11px;"));
+        setAddDeviceStatus(tr("Connected: %1 (was %2)").arg(finalAddr).arg(foundPort), QStringLiteral("green"));
         outLog(QString("device added: %1 (fixed from port %2)").arg(finalAddr).arg(foundPort), false);
     } else {
-        m_addDeviceStatusLabel->setText(tr("Connected: %1 (could not fix to 5555)").arg(finalAddr));
-        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: orange; font-size: 11px;"));
+        setAddDeviceStatus(tr("Connected: %1 (could not fix to 5555)").arg(finalAddr), QStringLiteral("orange"));
         outLog(QString("device added: %1 (5555 connect failed)").arg(finalAddr), false);
     }
     m_addDeviceIpEdit->clear();
     m_addDeviceBtn->setEnabled(true);
+}
+
+void Dialog::setAddDeviceStatus(const QString &msg, const QString &color)
+{
+    m_addDeviceStatusLabel->setText(msg);
+    m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 11px;").arg(color));
+}
+
+void Dialog::startConnectConfirmWatch(qsc::AdbProcess *adb, const QString &addr)
+{
+    // 计时器挂在 adb 进程上：进程销毁时计时器一起销毁，不会误报已结束的连接
+    auto *timer = new QTimer(adb);
+    timer->setSingleShot(true);
+    connect(timer, &QTimer::timeout, this, [this, addr]() {
+        // adb connect 迟迟不返回 = 设备正弹授权框等用户点确认，不算失败
+        setAddDeviceStatus(tr("Waiting for authorization on %1, please confirm on the device").arg(addr),
+                           QStringLiteral("orange"));
+    });
+    timer->start(5000);
+}
+
+void Dialog::addWirelessDeviceToList(const QString &addr, bool offline)
+{
+    const QString serial = addr.split(' ').first();
+    for (int i = 0; i < m_wirelessDeviceList->count(); ++i) {
+        QListWidgetItem *item = m_wirelessDeviceList->item(i);
+        if (item->text().split(' ').first() == serial) {
+            if (!offline) {
+                // 已在列表（可能是置灰离线项）→ 恢复为在线显示
+                item->setText(wirelessDisplayText(serial));
+                item->setData(Qt::ForegroundRole, QVariant());
+            }
+            return;
+        }
+    }
+    if (offline) {
+        // 记忆里处理过但当前不在线：置灰 + (offline) 标注，可选中修端口重连
+        QListWidgetItem *item = new QListWidgetItem(wirelessDisplayText(serial, true));
+        item->setForeground(QColor(128, 128, 128));
+        m_wirelessDeviceList->addItem(item);
+        return;
+    }
+    m_wirelessDeviceList->addItem(wirelessDisplayText(serial));
+    Config::getInstance().rememberWirelessDevice(serial);
+}
+
+QString Dialog::wirelessDisplayText(const QString &serial, bool offline)
+{
+    QString display = serial;
+    // 有自定义昵称就带上显示（默认名 "Phone" 不显示）
+    const QString nick = Config::getInstance().getNickName(serial);
+    if (!nick.isEmpty() && nick != QStringLiteral("Phone")) {
+        display += QString(" (%1)").arg(nick);
+    }
+    if (offline) {
+        display += " (offline)";
+    }
+    return display;
+}
+
+void Dialog::applyAddDeviceNickname(const QString &serial)
+{
+    if (!m_addDeviceNickname.isEmpty()) {
+        Config::getInstance().setNickName(serial, m_addDeviceNickname);
+        outLog(QString("nickname %1 -> %2").arg(serial).arg(m_addDeviceNickname), false);
+    }
+    m_addDeviceNickname.clear();
+    if (m_addDeviceNameEdit) {
+        m_addDeviceNameEdit->clear();
+    }
 }
 
 void Dialog::on_fixSelectedDevicePort_clicked()
@@ -2261,6 +2457,12 @@ void Dialog::on_useSingleModeCheck_clicked()
 
 void Dialog::on_serialBox_currentIndexChanged(const QString &arg1)
 {
+    // 列表重建（clear→归零→恢复原选中）会连发多次该信号，serial 没变时
+    // 不重载昵称，避免自动刷新把用户正在输入的设备名覆盖掉
+    if (arg1 == m_lastNickLoadedSerial) {
+        return;
+    }
+    m_lastNickLoadedSerial = arg1;
     ui->userNameEdt->setText(Config::getInstance().getNickName(arg1));
 }
 
