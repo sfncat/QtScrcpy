@@ -55,9 +55,9 @@ sed -i "/windres/s|D:[/\\\\]workgit[/\\\\]QtScrcpy[/\\\\]QtScrcpy[/\\\\]res[/\\\
 # 这里补一份副本让 windres 找得到
 cp "$ROOT/QtScrcpy/res/QtScrcpy.ico" "$BUILD/QtScrcpy/QtScrcpy.ico"
 
-echo "== [3/3] 构建 QtScrcpy =="
-uv run cmake --build "$BUILD" --target QtScrcpy -j8
+echo "== [3/3] 构建 QtScrcpy / QtScrcpyMcp =="
+uv run cmake --build "$BUILD" --target QtScrcpy QtScrcpyMcp -j8
 
 echo "== 构建产物 =="
-find "$BUILD" -name "QtScrcpy.exe" -type f 2>/dev/null | head -3
+find "$BUILD" -name "QtScrcpy*.exe" -type f 2>/dev/null | head -3
 echo "BUILD_OK"

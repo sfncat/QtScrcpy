@@ -21,8 +21,8 @@ echo "== [3/4] CMake 配置 =="
 # 互相覆盖 libQtScrcpyCore.a（静态库不分平台名，被另一平台覆盖后链接必失败）
 cmake -S "$REPO" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DQC_CPU_ARCH=x64_linux
 
-echo "== [4/4] 构建 QtScrcpy =="
-cmake --build "$BUILD" --target QtScrcpy -j"$(nproc)"
+echo "== [4/4] 构建 QtScrcpy / QtScrcpyMcp =="
+cmake --build "$BUILD" --target QtScrcpy QtScrcpyMcp -j"$(nproc)"
 
 echo "== 构建产物 =="
 find "$BUILD" -name "QtScrcpy" -type f 2>/dev/null | head -3

@@ -79,20 +79,47 @@ static QString serverLocalPath()
 QJsonObject Tools::listTools()
 {
     QJsonArray tools;
-    struct Entry { const char *name; const char *description; };
+    // 每个工具的 inputSchema 按实际参数写全，AI 客户端才能正确传参
+    struct Prop { const char *name; const char *type; const char *desc; };
+    struct Entry {
+        const char *name;
+        const char *description;
+        QList<Prop> props;
+        QStringList required;
+    };
     const Entry entries[] = {
         {"list_devices",
-         "List connected Android devices via `adb devices`. Returns the serial list."},
+         "List connected Android devices via `adb devices`. Returns {devices:[serial...], count}.",
+         {},
+         {}},
         {"wireless_connect",
-         "Connect to a device over Wi-Fi. Params: address (e.g. 192.168.1.10:5555)."},
+         "Connect to a device over Wi-Fi. Returns {connected, address, stdout}.",
+         {{"address", "string", "Device address, e.g. \"192.168.1.10\" (port defaults to 5555) or \"192.168.1.10:37123\""}},
+         {"address"}},
         {"fix_port",
-         "Fix/correct the adb tunnel port for a device. Params: serial, port, socketName."},
+         "(Re)create an adb reverse tunnel for a device: remove stale reverse/forward on the port, then `adb reverse localabstract:<socketName> tcp:<port>`. Returns {serial, port, socketName, reverseRemoved, forwardRemoved, reverseCreated}.",
+         {{"serial", "string", "Device serial (USB serial or ip:port)"},
+          {"port", "string", "Local TCP port for the tunnel"},
+          {"socketName", "string", "Device-side localabstract socket name, default \"scrcpy\""}},
+         {"serial", "port"}},
         {"batch_install_apk",
-         "Install an APK on multiple devices. Params: apkPath, serials[]."},
+         "Install an APK on multiple devices sequentially (`adb install -r`). Returns {apkPath, total, success, results:[{serial,success,stdout,stderr}]}.",
+         {{"apkPath", "string", "Absolute path to the .apk file"},
+          {"serials", "array", "Device serials to install on"}},
+         {"apkPath", "serials"}},
         {"start_mirroring",
-         "Start screen mirroring on a device. Params: serial, maxSize, bitRate, maxFps, useReverse."},
+         "Start screen mirroring on a device (pushes scrcpy-server and opens a window). Returns {serial, started, deviceName, size}.",
+         {{"serial", "string", "Device serial"},
+          {"port", "string", "Optional local port (auto-assigned when omitted)"},
+          {"maxSize", "integer", "Optional video max size (e.g. 1920)"},
+          {"bitRate", "integer", "Optional video bitrate in bps (e.g. 8000000)"},
+          {"maxFps", "integer", "Optional frame rate cap (e.g. 60)"},
+          {"useReverse", "boolean", "Use adb reverse tunnel (default true; false = adb forward)"}},
+         {"serial"}},
         {"stop_mirroring",
-         "Stop screen mirroring on a device. Params: serial."},
+         "Stop screen mirroring on a device. Returns {serial, stopped}.",
+         {{"serial", "string", "Device serial"}},
+         {"serial"}},
     };
 
     for (const Entry &e : entries) {
@@ -102,8 +129,16 @@ QJsonObject Tools::listTools()
         QJsonObject schema;
         schema.insert("type", "object");
         QJsonObject props;
+        for (const Prop &p : e.props) {
+            QJsonObject prop;
+            prop.insert("type", QString::fromUtf8(p.type));
+            prop.insert("description", QString::fromUtf8(p.desc));
+            props.insert(QString::fromUtf8(p.name), prop);
+        }
         QJsonArray required;
-        // Minimal schema: we accept any object; clients pass documented params.
+        for (const QString &r : e.required) {
+            required.append(r);
+        }
         schema.insert("properties", props);
         schema.insert("required", required);
         tool.insert("inputSchema", schema);

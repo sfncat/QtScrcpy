@@ -3,6 +3,7 @@
 
 #include <QCoreApplication>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QTextStream>
 #include <QThread>
@@ -157,10 +158,24 @@ void Server::handleRequest(const QJsonObject &request)
         QString name = params.value("name").toString();
         QJsonObject arguments = params.value("arguments").toObject();
         QJsonObject result = Tools::call(name, arguments);
+        // MCP 规范要求 tools/call 的 result 是 {"content":[{type,text}...], "isError":bool}。
+        // 工具返回的原始 JSON 序列化成 text 内容；带 content 的错误结果原样透传。
+        QJsonObject wrapped;
+        if (result.contains("content")) {
+            wrapped = result;
+        } else {
+            QJsonArray content;
+            QJsonObject text;
+            text.insert("type", "text");
+            text.insert("text", QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Compact)));
+            content.append(text);
+            wrapped.insert("content", content);
+            wrapped.insert("isError", false);
+        }
         QJsonObject resp;
         resp.insert("jsonrpc", QStringLiteral("2.0"));
         resp.insert("id", id);
-        resp.insert("result", result);
+        resp.insert("result", wrapped);
         sendResponse(resp);
         return;
     }

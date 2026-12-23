@@ -62,6 +62,9 @@ CLI 输出全部走 stdout，可安全重定向/脚本化。
 （列设备、连接、装 apk、修端口……）暴露给 AI 助手调用。CLI/MCP/GUI 是同一
 二进制的三种互斥运行模式。
 
+完整接口文档（CLI 全部命令、MCP 工具参数与返回值、客户端接入配置）：
+[docs/MCP_API.md](docs/MCP_API.md)
+
 ### Device Manager 页（无线设备管理）
 
 - **按 IP 添加**：输入 IP（可选填设备名），工具自动完成发现与连接：

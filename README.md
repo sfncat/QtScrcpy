@@ -62,6 +62,9 @@ All CLI output goes to stdout and is safe to redirect/script.
 tools (list devices, connect, install apk, fix port...) so AI assistants can
 drive them. CLI/MCP/GUI are mutually exclusive modes of one binary.
 
+Full interface reference (all CLI commands, MCP tools with parameters and
+return values, client config): [docs/MCP_API.md](docs/MCP_API.md)
+
 ### Device Manager tab (wireless device management)
 
 - **Add by IP**: enter an IP (optionally a device name) and the tool finds the
