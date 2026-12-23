@@ -29,6 +29,7 @@ class QCheckBox;
 class QGroupBox;
 class QPushButton;
 class QSpinBox;
+class QTcpSocket;
 class PortFixer;
 class BatchInstaller;
 class Dialog : public QWidget
@@ -90,11 +91,21 @@ private slots:
 
     // 设备管理页
     void on_refreshWirelessDevices_clicked();
+    void on_addDeviceBtn_clicked();
     void on_fixSelectedDevicePort_clicked();
     void on_selectApkFile_clicked();
     void on_batchInstallApk_clicked();
     /// 逐台修正选中设备的端口（队列驱动，多选时每台都会被修正）
     void fixNextDevicePort();
+
+    // 手动添加设备的多步流程（优先级：adb mDNS → 单播 mDNS → 5555 → 端口扫描）
+    void addDeviceStep0_mdnsDiscover(const QString &ip);
+    void addDeviceStep0b_unicastMdns(const QString &ip);
+    void addDeviceStep1_tryConnect5555(const QString &ip);
+    void addDeviceStep2_scanPort(const QString &ip, int resumeFrom = 0);
+    void addDeviceStep3_connectFoundPort(const QString &ip, quint16 port);
+    void addDeviceStep4_fixPort5555(const QString &ip, quint16 foundPort);
+    void finishAddDevice(const QString &, quint16, const QString &, bool);
 
 private:
     bool checkAdbRun();
@@ -165,6 +176,9 @@ private:
     // 设备管理页控件
     QListWidget *m_wirelessDeviceList = nullptr;
     QPushButton *m_refreshWirelessDevicesBtn = nullptr;
+    QLineEdit *m_addDeviceIpEdit = nullptr;
+    QPushButton *m_addDeviceBtn = nullptr;
+    QLabel *m_addDeviceStatusLabel = nullptr;
     QPushButton *m_fixSelectedDevicePortBtn = nullptr;
     QPushButton *m_selectApkFileBtn = nullptr;
     QPushButton *m_batchInstallBtn = nullptr;
@@ -174,6 +188,10 @@ private:
     BatchInstaller *m_batchInstaller = nullptr;
     PortFixer *m_portFixer = nullptr;
     QStringList m_pendingFixSerials; // 待逐台修正端口的 serial 队列（多选时依次处理）
+
+    // 手动添加设备流程状态
+    QString m_addDeviceIp;
+    QString m_scanIp;
 };
 
 #endif // DIALOG_H

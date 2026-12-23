@@ -31,6 +31,10 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QUrl>
+#include <QTcpSocket>
+#include <QUdpSocket>
+#include <QHostAddress>
+#include <QElapsedTimer>
 
 #include "config.h"
 #include "dialog.h"
@@ -294,6 +298,8 @@ Dialog::Dialog(QWidget *parent) : QWidget(parent), ui(new Ui::Widget)
 
     connect(m_refreshWirelessDevicesBtn, &QPushButton::clicked,
             this, &Dialog::on_refreshWirelessDevices_clicked);
+    connect(m_addDeviceBtn, &QPushButton::clicked,
+            this, &Dialog::on_addDeviceBtn_clicked);
     connect(m_fixSelectedDevicePortBtn, &QPushButton::clicked,
             this, &Dialog::on_fixSelectedDevicePort_clicked);
     connect(m_selectApkFileBtn, &QPushButton::clicked,
@@ -430,6 +436,20 @@ void Dialog::initUI()
 
     auto *wirelessGroup = new QGroupBox(tr("Wireless devices"), deviceManagePage);
     auto *wirelessLayout = new QVBoxLayout(wirelessGroup);
+
+    // 手动添加设备行：输入 IP（可带端口），点 Add 执行 adb connect
+    auto *addDeviceRow = new QHBoxLayout();
+    m_addDeviceIpEdit = new QLineEdit(wirelessGroup);
+    m_addDeviceIpEdit->setPlaceholderText(tr("Device IP (e.g. 192.168.1.100)"));
+    m_addDeviceBtn = new QPushButton(tr("Add"), wirelessGroup);
+    addDeviceRow->addWidget(m_addDeviceIpEdit, 1);
+    addDeviceRow->addWidget(m_addDeviceBtn);
+    connect(m_addDeviceIpEdit, &QLineEdit::returnPressed, m_addDeviceBtn, &QPushButton::click);
+    wirelessLayout->addLayout(addDeviceRow);
+    m_addDeviceStatusLabel = new QLabel(wirelessGroup);
+    m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+    wirelessLayout->addWidget(m_addDeviceStatusLabel);
+
     m_wirelessDeviceList = new QListWidget(wirelessGroup);
     m_wirelessDeviceList->setSelectionMode(QAbstractItemView::ExtendedSelection);
     wirelessLayout->addWidget(m_wirelessDeviceList);
@@ -1652,6 +1672,507 @@ void Dialog::on_refreshWirelessDevices_clicked()
     DeviceManager::instance().enumerateWirelessDevices();
 }
 
+void Dialog::on_addDeviceBtn_clicked()
+{
+    QString ip = m_addDeviceIpEdit->text().trimmed();
+    if (ip.isEmpty()) {
+        m_addDeviceStatusLabel->setText(tr("Please enter device IP"));
+        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: orange; font-size: 11px;"));
+        return;
+    }
+
+    m_addDeviceIp = ip;
+    m_addDeviceBtn->setEnabled(false);
+    m_addDeviceStatusLabel->setText(tr("Discovering via mDNS..."));
+    m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+    outLog(QString("add device %1: trying mDNS...").arg(ip), false);
+    addDeviceStep0_mdnsDiscover(ip);
+}
+
+// ---- 单播 mDNS 查询 QThread ----
+// 直接向设备 5353 端口发 DNS 查询包，不依赖本机 mDNS 守护进程
+// （浏览器占着 UDP 5353 时 adb mdns 失效，但单播查询照样能拿到端口）
+namespace {
+// 构造 _adb-tls-connect._tcp.local 的 PTR 查询包（QCLASS 0x8001 = QU 单播位 + IN）
+QByteArray buildMdnsQuery()
+{
+    static const QByteArray nameLabels[] = {
+        "_adb-tls-connect", "_tcp", "local"
+    };
+    QByteArray pkt;
+    pkt.append('\x00').append('\x00'); // transaction ID = 0
+    pkt.append('\x00').append('\x00'); // flags
+    pkt.append('\x00').append('\x01'); // QDCOUNT = 1
+    pkt.append('\x00').append('\x00'); // ANCOUNT
+    pkt.append('\x00').append('\x00'); // NSCOUNT
+    pkt.append('\x00').append('\x00'); // ARCOUNT
+    for (const QByteArray &label : nameLabels) {
+        pkt.append(static_cast<char>(label.size()));
+        pkt.append(label);
+    }
+    pkt.append('\x00');             // 根标签结束
+    pkt.append('\x00').append('\x0C'); // QTYPE = 12 (PTR)
+    pkt.append('\x80').append('\x01'); // QCLASS = 0x8001 (QU + IN)
+    return pkt;
+}
+
+// 跳过 DNS 域名（含压缩指针 0xC0 开头）
+int skipDnsName(const QByteArray &data, int off)
+{
+    while (off < data.size()) {
+        const char len = data.at(off);
+        if (len == 0) {
+            return off + 1;
+        }
+        if ((static_cast<quint8>(len) & 0xC0) == 0xC0) {
+            return off + 2; // 压缩指针：2 字节
+        }
+        off += 1 + static_cast<quint8>(len);
+    }
+    return off;
+}
+
+// 从 mDNS 应答里解析 SRV 记录（TYPE=33）中的端口
+quint16 parseMdnsSrvPort(const QByteArray &data)
+{
+    if (data.size() < 12) {
+        return 0;
+    }
+    const quint16 anCount = (static_cast<quint8>(data.at(6)) << 8) | static_cast<quint8>(data.at(7));
+    const quint16 nsCount = (static_cast<quint8>(data.at(8)) << 8) | static_cast<quint8>(data.at(9));
+    const quint16 arCount = (static_cast<quint8>(data.at(10)) << 8) | static_cast<quint8>(data.at(11));
+
+    // mDNS 应答的 QDCOUNT 通常为 0（应答不回显问题段），必须按包头实际值跳过
+    const quint16 qdCount = (static_cast<quint8>(data.at(4)) << 8) | static_cast<quint8>(data.at(5));
+    int off = 12;
+    for (int i = 0; i < qdCount && off + 1 < data.size(); ++i) {
+        off = skipDnsName(data, off);
+        off += 4; // QTYPE + QCLASS
+    }
+
+    const int totalRecords = anCount + nsCount + arCount;
+    for (int i = 0; i < totalRecords && off < data.size(); ++i) {
+        off = skipDnsName(data, off);          // 名称
+        if (off + 10 > data.size()) break;
+        const quint16 type = (static_cast<quint8>(data.at(off)) << 8) | static_cast<quint8>(data.at(off + 1));
+        const quint16 rdLen = (static_cast<quint8>(data.at(off + 8)) << 8) | static_cast<quint8>(data.at(off + 9));
+        const int rdStart = off + 10;
+        off = rdStart + rdLen;
+        if (type == 33 && rdLen >= 6) { // SRV: prio(2) weight(2) port(2) target
+            return (static_cast<quint8>(data.at(rdStart + 4)) << 8) | static_cast<quint8>(data.at(rdStart + 5));
+        }
+    }
+    return 0;
+}
+} // namespace
+
+class MdnsQueryWorker : public QThread
+{
+    Q_OBJECT
+public:
+    explicit MdnsQueryWorker(const QString &ip, QObject *parent = nullptr)
+        : QThread(parent), m_ip(ip) {}
+
+    quint16 foundPort() const { return m_port; }
+
+protected:
+    void run() override
+    {
+        qInfo() << "[adddev] worker run enter" << m_ip;
+        QUdpSocket socket;
+        const QByteArray query = buildMdnsQuery();
+        if (!socket.writeDatagram(query, QHostAddress(m_ip), 5353)) {
+            qInfo() << "[adddev] worker writeDatagram FAILED";
+            return;
+        }
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 1500) {
+            if (socket.hasPendingDatagrams()) {
+                QByteArray datagram;
+                datagram.resize(socket.pendingDatagramSize());
+                QHostAddress sender;
+                quint16 senderPort = 0;
+                socket.readDatagram(datagram.data(), datagram.size(), &sender, &senderPort);
+                const quint16 port = parseMdnsSrvPort(datagram);
+                qInfo() << "[adddev] worker got datagram" << datagram.size() << "parsed port" << port;
+                if (port != 0) {
+                    m_port = port;
+                    qInfo() << "[adddev] worker FOUND port" << port << "elapsed" << timer.elapsed() << "ms";
+                    return;
+                }
+            } else {
+                socket.waitForReadyRead(200);
+            }
+        }
+        qInfo() << "[adddev] worker TIMEOUT, elapsed" << timer.elapsed() << "ms";
+    }
+
+private:
+    QString m_ip;
+    quint16 m_port = 0;
+};
+
+// ---- 端口扫描器（主线程事件驱动）----
+// 一波 QTcpSocket 靠 Qt 事件循环同时推进，不逐个阻塞等待；
+// 对「丢 SYN 不回 RST」的设备（实测约 2.8s 才报失败），每个连接按
+// 年龄 600ms 就放弃，不等系统级超时。LAN 内开放端口 SYN-ACK 毫秒级返回，
+// 600ms 判死绰绰有余。
+class PortScanner : public QObject
+{
+    Q_OBJECT
+public:
+    PortScanner(const QString &ip, int fromPort, int toPort, QObject *parent = nullptr)
+        : QObject(parent), m_ip(ip), m_from(fromPort), m_to(toPort) {}
+
+    quint16 foundPort() const { return m_foundPort; }
+
+    void start()
+    {
+        if (!m_timer) {
+            m_timer = new QTimer(this);
+            connect(m_timer, &QTimer::timeout, this, &PortScanner::onTick);
+        }
+        m_timer->start(50);
+        qInfo() << "[adddev] scan start" << m_from << "-" << m_to;
+        launchNextWave();
+    }
+
+signals:
+    void scanProgress(int tried, int total);
+    void finished();
+
+private slots:
+    void onTick()
+    {
+        if (m_foundPort != 0) {
+            finishScan();
+            return;
+        }
+        // 清理本波中已失败（RST 拒绝）或超龄（丢包型设备）的连接
+        const bool waveExpired = m_waveAge.elapsed() > kGiveUpMs;
+        for (int i = m_sockets.size() - 1; i >= 0; --i) {
+            QTcpSocket *s = m_sockets[i];
+            const bool failed = s->state() == QAbstractSocket::UnconnectedState
+                && s->error() != QAbstractSocket::UnknownSocketError;
+            if (failed || waveExpired) {
+                s->deleteLater();
+                m_sockets.remove(i);
+            }
+        }
+        if (!m_sockets.isEmpty()) {
+            return; // 本波还在推进，等下一个 tick
+        }
+        emit scanProgress(m_waveEnd - m_from + 1, m_to - m_from + 1);
+        if (m_waveEnd >= m_to) {
+            finishScan(); // 整个范围扫完仍无开放端口
+            return;
+        }
+        launchNextWave();
+    }
+
+private:
+    void launchNextWave()
+    {
+        const int batchEnd = qMin(m_nextPort + kBatchSize - 1, m_to);
+        m_waveAge.start();
+        for (int port = m_nextPort; port <= batchEnd; ++port) {
+            auto *s = new QTcpSocket(this);
+            s->setProperty("port", port);
+            connect(s, &QTcpSocket::connected, this, [this, s]() {
+                m_foundPort = s->property("port").toInt();
+            });
+            s->connectToHost(QHostAddress(m_ip), static_cast<quint16>(port));
+            m_sockets.append(s);
+        }
+        m_waveEnd = batchEnd;
+        m_nextPort = batchEnd + 1;
+        qInfo() << "[adddev] scan wave" << m_from << "->" << m_waveEnd;
+    }
+
+    void finishScan()
+    {
+        m_timer->stop();
+        for (auto *s : m_sockets) s->deleteLater();
+        m_sockets.clear();
+        emit finished();
+    }
+
+    static constexpr int kBatchSize = 1024;
+    static constexpr int kGiveUpMs = 600;
+    QString m_ip;
+    int m_from, m_to;
+    int m_nextPort = 0;
+    int m_waveEnd = 0;
+    quint16 m_foundPort = 0;
+    QTimer *m_timer = nullptr;
+    QElapsedTimer m_waveAge;
+    QVector<QTcpSocket *> m_sockets;
+};
+void Dialog::addDeviceStep0_mdnsDiscover(const QString &ip)
+{
+    qInfo() << "[adddev] step0 enter" << ip;
+    // adb mdns services 列出局域网内 _adb-tls-connect._tcp 服务
+    auto *adb = new qsc::AdbProcess(this);
+    connect(adb, &qsc::AdbProcess::adbProcessResult, this,
+            [this, adb, ip](qsc::AdbProcess::ADB_EXEC_RESULT result) {
+        if (result == qsc::AdbProcess::AER_SUCCESS_START) {
+            return; // adbProcessResult fires for both START and EXEC; only EXEC is the command result
+        }
+        qInfo() << "[adddev] step0 adb result" << result << "out len" << adb->getStdOut().size();
+        adb->deleteLater();
+        if (result == qsc::AdbProcess::AER_SUCCESS_EXEC) {
+            const QString out = adb->getStdOut();
+            // 输出格式：adb-XXXX  _adb-tls-connect._tcp  192.168.5.42:37123
+            // 按行匹配目标 IP
+            const QStringList lines = out.split('\n');
+            for (const QString &line : lines) {
+                if (line.contains(ip, Qt::CaseInsensitive)) {
+                    // 提取 ip:port
+                    QRegularExpression reg(QString("(%1):(\\d+)").arg(QRegularExpression::escape(ip)));
+                    QRegularExpressionMatch match = reg.match(line);
+                    if (match.hasMatch()) {
+                        quint16 port = match.captured(2).toUShort();
+                        m_addDeviceStatusLabel->setText(tr("mDNS found port %1, connecting...").arg(port));
+                        addDeviceStep3_connectFoundPort(ip, port);
+                        return;
+                    }
+                }
+            }
+        }
+        // adb mDNS 没找到，试单播 mDNS 查询（不依赖 adb 的 mDNS 守护进程）
+        m_addDeviceStatusLabel->setText(tr("adb mDNS empty, trying unicast mDNS..."));
+        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+        addDeviceStep0b_unicastMdns(ip);
+    });
+
+    QStringList args;
+    args << "mdns" << "services";
+    adb->execute("", args);
+}
+
+void Dialog::addDeviceStep0b_unicastMdns(const QString &ip)
+{
+    qInfo() << "[adddev] step0b enter";
+    // 直接向设备 5353 端口发 DNS 查询，~0.6s 出端口
+    auto *worker = new MdnsQueryWorker(ip, this);
+    connect(worker, &QThread::finished, this, [this, worker, ip]() {
+        qInfo() << "[adddev] step0b finished, port" << worker->foundPort();
+        const quint16 port = worker->foundPort();
+        worker->deleteLater();
+        if (port != 0) {
+            m_addDeviceStatusLabel->setText(tr("mDNS found port %1, connecting...").arg(port));
+            addDeviceStep3_connectFoundPort(ip, port);
+            return;
+        }
+        // 单播 mDNS 也没响应，试 5555
+        m_addDeviceStatusLabel->setText(tr("mDNS not found, trying port 5555..."));
+        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+        addDeviceStep1_tryConnect5555(ip);
+    });
+    worker->start();
+}
+
+void Dialog::addDeviceStep1_tryConnect5555(const QString &ip)
+{
+    qInfo() << "[adddev] step1 enter";
+    auto *adb = new qsc::AdbProcess(this);
+    connect(adb, &qsc::AdbProcess::adbProcessResult, this,
+            [this, adb, ip](qsc::AdbProcess::ADB_EXEC_RESULT result) {
+        if (result == qsc::AdbProcess::AER_SUCCESS_START) {
+            return; // START is the process-started signal, not the command result
+        }
+        qInfo() << "[adddev] step1 adb result" << result << "out:" << adb->getStdOut().trimmed();
+        if (result == qsc::AdbProcess::AER_SUCCESS_EXEC) {
+            const QString out = adb->getStdOut();
+            if (out.contains("connected to", Qt::CaseInsensitive)
+                    || out.contains("already connected", Qt::CaseInsensitive)) {
+                adb->deleteLater();
+                m_wirelessDeviceList->addItem(ip + ":5555");
+                m_fixSelectedDevicePortBtn->setEnabled(true);
+                m_batchInstallBtn->setEnabled(true);
+                m_addDeviceStatusLabel->setText(tr("Connected: %1:5555").arg(ip));
+                m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: green; font-size: 11px;"));
+                outLog(QString("device added: %1:5555").arg(ip), false);
+                m_addDeviceIpEdit->clear();
+                m_addDeviceBtn->setEnabled(true);
+                return;
+            }
+        }
+        adb->deleteLater();
+        // 5555 不通，扫描高位端口
+        m_addDeviceStatusLabel->setText(tr("Port 5555 not open, scanning 30000-65535..."));
+        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+        addDeviceStep2_scanPort(ip);
+    });
+
+    QStringList args;
+    args << "connect" << (ip + ":5555");
+    adb->execute("", args);
+}
+
+
+void Dialog::addDeviceStep2_scanPort(const QString &ip, int resumeFrom)
+{
+    const int fromPort = resumeFrom > 0 ? resumeFrom : 30000;
+    m_addDeviceStatusLabel->setText(tr("Scanning ports on %1...").arg(ip));
+    m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+    outLog(QString("add device %1: scanning %2-65535...").arg(ip).arg(fromPort), false);
+
+    auto *scanner = new PortScanner(ip, fromPort, 65535, this);
+    connect(scanner, &PortScanner::scanProgress, this,
+            [this](int tried, int total) {
+                if (tried > 0 && tried % 2000 == 0) {
+                    m_addDeviceStatusLabel->setText(tr("Scanning... %1/%2").arg(tried).arg(total));
+                }
+            });
+    connect(scanner, &PortScanner::finished, this, [this, scanner, ip, fromPort]() {
+        quint16 port = scanner->foundPort();
+        scanner->deleteLater();
+        if (port == 0) {
+            m_addDeviceStatusLabel->setText(tr("No open port found on %1").arg(ip));
+            m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: red; font-size: 11px;"));
+            outLog(QString("no open port found on %1").arg(ip), false);
+            m_addDeviceBtn->setEnabled(true);
+            return;
+        }
+        outLog(QString("scan found open port %1").arg(port), false);
+        addDeviceStep3_connectFoundPort(ip, port);
+    });
+    scanner->start();
+}
+
+void Dialog::addDeviceStep3_connectFoundPort(const QString &ip, quint16 port)
+{
+    auto *adb = new qsc::AdbProcess(this);
+    connect(adb, &qsc::AdbProcess::adbProcessResult, this,
+            [this, adb, ip, port](qsc::AdbProcess::ADB_EXEC_RESULT result) {
+        if (result == qsc::AdbProcess::AER_SUCCESS_START) {
+            return; // START is the process-started signal, not the command result
+        }
+        if (result == qsc::AdbProcess::AER_SUCCESS_EXEC) {
+            const QString out = adb->getStdOut();
+            if (out.contains("connected to", Qt::CaseInsensitive)
+                    || out.contains("already connected", Qt::CaseInsensitive)) {
+                adb->deleteLater();
+                // 连接成功，尝试改回 5555
+                QString serial = QString("%1:%2").arg(ip).arg(port);
+                m_addDeviceStatusLabel->setText(tr("Connected on %1, fixing to 5555...").arg(serial));
+                m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+                addDeviceStep4_fixPort5555(ip, port);
+                return;
+            }
+            // TCP 通但 adb connect 失败（offline）：adb disconnect 后从下一端口继续扫
+            outLog(QString("adb connect to %1:%2 failed, trying next port...").arg(ip).arg(port), false);
+            adb->deleteLater();
+            auto *disconnectAdb = new qsc::AdbProcess(this);
+            connect(disconnectAdb, &qsc::AdbProcess::adbProcessResult, this,
+                    [this, ip, port](qsc::AdbProcess::ADB_EXEC_RESULT) {
+                addDeviceStep2_scanPort(ip, port + 1);
+            });
+            QStringList discArgs;
+            discArgs << "disconnect" << QString("%1:%2").arg(ip).arg(port);
+            disconnectAdb->execute("", discArgs);
+            return;
+        }
+        adb->deleteLater();
+        const QString err = adb->getErrorOut().trimmed();
+        m_addDeviceStatusLabel->setText(tr("Connect to port %1 failed: %2").arg(port).arg(
+            err.isEmpty() ? QStringLiteral("unknown") : err));
+        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: red; font-size: 11px;"));
+        outLog(QString("connect to %1:%2 failed").arg(ip).arg(port), false);
+        m_addDeviceBtn->setEnabled(true);
+    });
+
+    QStringList args;
+    args << "connect" << QString("%1:%2").arg(ip).arg(port);
+    adb->execute("", args);
+}
+
+void Dialog::addDeviceStep4_fixPort5555(const QString &ip, quint16 foundPort)
+{
+    QString serial = QString("%1:%2").arg(ip).arg(foundPort);
+    auto *adb = new qsc::AdbProcess(this);
+    connect(adb, &qsc::AdbProcess::adbProcessResult, this,
+            [this, adb, ip, foundPort, serial](qsc::AdbProcess::ADB_EXEC_RESULT result) {
+        if (result == qsc::AdbProcess::AER_SUCCESS_START) {
+            return; // START is the process-started signal, not the command result
+        }
+        adb->deleteLater();
+        if (result != qsc::AdbProcess::AER_SUCCESS_EXEC) {
+            // tcpip 5555 失败，但已连上 foundPort，照样加入列表
+            m_wirelessDeviceList->addItem(serial);
+            m_fixSelectedDevicePortBtn->setEnabled(true);
+            m_batchInstallBtn->setEnabled(true);
+            m_addDeviceStatusLabel->setText(tr("Connected: %1 (could not fix to 5555)").arg(serial));
+            m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: orange; font-size: 11px;"));
+            outLog(QString("device added: %1 (tcpip 5555 failed)").arg(serial), false);
+            m_addDeviceIpEdit->clear();
+            m_addDeviceBtn->setEnabled(true);
+            return;
+        }
+
+        // tcpip 5555 成功：断开旧端口，连 5555
+        m_addDeviceStatusLabel->setText(tr("Port fixed, connecting to 5555..."));
+        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
+        auto *adb2 = new qsc::AdbProcess(this);
+        connect(adb2, &qsc::AdbProcess::adbProcessResult, this,
+                [this, adb2, ip, foundPort, serial](qsc::AdbProcess::ADB_EXEC_RESULT r2) {
+            if (r2 == qsc::AdbProcess::AER_SUCCESS_START) {
+                return; // START is the process-started signal, not the command result
+            }
+            adb2->deleteLater();
+            // 无论 disconnect 成败都继续连 5555
+            auto *adb3 = new qsc::AdbProcess(this);
+            connect(adb3, &qsc::AdbProcess::adbProcessResult, this,
+                    [this, adb3, ip, foundPort, serial](qsc::AdbProcess::ADB_EXEC_RESULT r3) {
+                if (r3 == qsc::AdbProcess::AER_SUCCESS_START) {
+                    return; // START is the process-started signal, not the command result
+                }
+                adb3->deleteLater();
+                if (r3 == qsc::AdbProcess::AER_SUCCESS_EXEC) {
+                    const QString out = adb3->getStdOut();
+                    if (out.contains("connected to", Qt::CaseInsensitive)
+                            || out.contains("already connected", Qt::CaseInsensitive)) {
+                        finishAddDevice(ip, foundPort, ip + ":5555", true);
+                        return;
+                    }
+                }
+                // 连 5555 失败，用原端口
+                finishAddDevice(ip, foundPort, serial, false);
+            });
+            QStringList args3;
+            args3 << "connect" << (ip + ":5555");
+            adb3->execute("", args3);
+        });
+        QStringList args2;
+        args2 << "disconnect" << serial;
+        adb2->execute("", args2);
+    });
+
+    QStringList args;
+    args << "tcpip" << "5555";
+    adb->execute(serial, args);
+}
+
+void Dialog::finishAddDevice(const QString &, quint16 foundPort, const QString &finalAddr, bool fixedTo5555)
+{
+    m_wirelessDeviceList->addItem(finalAddr);
+    m_fixSelectedDevicePortBtn->setEnabled(true);
+    m_batchInstallBtn->setEnabled(true);
+    if (fixedTo5555) {
+        m_addDeviceStatusLabel->setText(tr("Connected: %1 (was %2)").arg(finalAddr).arg(foundPort));
+        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: green; font-size: 11px;"));
+        outLog(QString("device added: %1 (fixed from port %2)").arg(finalAddr).arg(foundPort), false);
+    } else {
+        m_addDeviceStatusLabel->setText(tr("Connected: %1 (could not fix to 5555)").arg(finalAddr));
+        m_addDeviceStatusLabel->setStyleSheet(QStringLiteral("color: orange; font-size: 11px;"));
+        outLog(QString("device added: %1 (5555 connect failed)").arg(finalAddr), false);
+    }
+    m_addDeviceIpEdit->clear();
+    m_addDeviceBtn->setEnabled(true);
+}
+
 void Dialog::on_fixSelectedDevicePort_clicked()
 {
     const QList<QListWidgetItem *> items = m_wirelessDeviceList->selectedItems();
@@ -1997,3 +2518,4 @@ void Dialog::syncPresetLevelToUi()
         ui->maxSizeBox->setCurrentIndex(maxSizeIdx);
     }
 }
+#include "dialog.moc"
