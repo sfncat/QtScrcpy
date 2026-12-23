@@ -163,15 +163,26 @@ private:
     void stepConnectFoundPort(quint16 port);
     void stepFixTo5555(quint16 foundPort);
     void stepConnect5555(quint16 foundPort);
+    void resolveConnectedState(quint16 lookupPort, int resolveMode, quint16 contextPort);
+    void pollAuthPending(qsc::AdbProcess *connectAdb, const std::function<void()> &abortAuth, quint16 port);
+    bool checkDeadline();
     void emitSuccess(bool fixed, const QString &serial, quint16 foundPort, const QString &via);
     void emitFailure(const QString &error);
     void appendStep(const QString &text);
+
+    // resolveConnectedState 的场景：决定校验通过/失败后的走向
+    enum ResolveMode { ResolveDirect5555 = 0, ResolveFoundPort = 1, ResolveAfterFix = 2 };
+    static constexpr int kMaxConnectAttempts = 8;   // connect 总尝试上限
+    static constexpr qint64 kDeadlineMs = 150000;   // 全流程死线 150s
 
     QString m_ip;
     int m_scanFrom = 30000;
     int m_scanTo = 65535;
     bool m_running = false;
     QStringList m_steps;
+    QElapsedTimer m_deadline;      // 全流程死线，防止单飞行被异常设备独占
+    int m_connectAttempts = 0;     // 已发起的 adb connect 次数（含失败续扫）
+    QString m_currentVia;          // 当前 connect 的路径标记（成功时写入 via）
 };
 
 #endif // WIRELESSFIX_H

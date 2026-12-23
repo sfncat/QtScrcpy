@@ -105,12 +105,14 @@ curl http://192.168.5.222:22201/devices
 | `steps` | 每步执行记录，排障用 |
 
 失败（HTTP 502）：`{"ok": false, "connected": false, "error": "...", "steps": [...]}`
-常见 `error`：
+常见 `error`（**前两条是终态**，重试无意义，需先在设备上处理）：
 
 | error 内容 | 含义 / 处理 |
 |------------|-------------|
-| `waiting for authorization on <ip>:<port>, please confirm on the device` | 设备上授权框没点确认——让用户在手机上点允许后重试 |
+| `waiting for authorization on <ip>:<port>, please confirm on the device` | 设备弹了授权框没点确认——**终态，不会重扫**（避免向手机反复刷弹框）。在手机上点"允许（一律允许）"后重新调用 |
 | `no open port found on <ip> (...)` | 全范围没扫到开放端口——设备不在网内 / 没开无线调试 |
+| `<N> connect attempts all failed on unresponsive ports, giving up` | 连续撞到无响应假端口（connect 尝试达上限 8 次）——设备状态异常，检查后重试 |
+| `fix-port timed out after 150s, aborted to free the task slot` | 全流程死线兜底——不会独占任务槽，稍后重试 |
 | `a fix-port task is already running` (HTTP 409) | 上一个任务还没跑完，稍后重试 |
 
 ### 错误码汇总
@@ -207,10 +209,15 @@ Invoke-RestMethod -Uri "$base/devices" | ConvertTo-Json -Depth 5
 
 设备第一次被这台服务控制时会弹授权框：
 
-1. 调用 `/fix-port`；若返回 `waiting for authorization`，让设备主人
-   在手机上点"允许（一律允许此网络）"
-2. 重新调用 `/fix-port`，拿到 `serial`（通常 `ip:5555`）
-3. 之后该设备掉线重连**不再弹框**，直接 `already-connected` 或自动修复
+1. 调用 `/fix-port`；服务在 connect 挂起期间会轮询设备授权状态，一旦检测到
+   `unauthorized` 即返回 `waiting for authorization` 终态提示（不会反复重扫
+   刷弹框）
+2. 让设备主人在手机上点"允许（一律允许此网络/此电脑）"
+3. 重新调用 `/fix-port`，拿到 `serial`（通常 `ip:5555`）
+4. 之后该设备掉线重连**不再弹框**，直接 `already-connected` 或自动修复
+
+保护机制：即使遇到异常设备，connect 尝试上限 8 次 + 全流程 150s 死线，
+任务槽必然释放，不会出现持续 409。
 
 ### 场景二：设备掉线恢复
 

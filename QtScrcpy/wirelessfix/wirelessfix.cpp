@@ -2,6 +2,7 @@
 
 #include <QHostAddress>
 #include <QJsonArray>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QUdpSocket>
 
@@ -180,7 +181,19 @@ void WirelessFixService::start(const QString &ip, int scanFrom, int scanTo)
     m_scanTo = scanTo >= m_scanFrom ? scanTo : 65535;
     m_running = true;
     m_steps.clear();
+    m_connectAttempts = 0;
+    m_deadline.start();
     stepCheckConnected();
+}
+
+bool WirelessFixService::checkDeadline()
+{
+    if (m_deadline.elapsed() < kDeadlineMs) {
+        return false;
+    }
+    emitFailure(QStringLiteral("fix-port timed out after %1s, aborted to free the task slot")
+                    .arg(kDeadlineMs / 1000));
+    return true;
 }
 
 void WirelessFixService::stepCheckConnected()
@@ -260,11 +273,16 @@ void WirelessFixService::stepUnicastMdns()
 
 void WirelessFixService::stepTryConnect5555()
 {
+    if (checkDeadline()) {
+        return;
+    }
     appendStep(QStringLiteral("try connect %1:5555").arg(m_ip));
+    m_currentVia = QStringLiteral("port5555");
     adbExec(QStringList() << QStringLiteral("connect") << (m_ip + QStringLiteral(":5555")), QString(),
             [this](qsc::AdbProcess::ADB_EXEC_RESULT r, qsc::AdbProcess *adb) {
         if (r == qsc::AdbProcess::AER_SUCCESS_EXEC && isConnectSuccess(adb->getStdOut())) {
-            emitSuccess(true, m_ip + QStringLiteral(":5555"), 5555, QStringLiteral("port5555"));
+            // connect 报成功也可能只是 TCP 通（设备其实在等授权确认），先校验真实状态
+            resolveConnectedState(5555, ResolveDirect5555, 5555);
             return;
         }
         appendStep(QStringLiteral("5555 not reachable, scanning"));
@@ -272,8 +290,108 @@ void WirelessFixService::stepTryConnect5555()
     });
 }
 
+// 校验刚 connect 的设备的真实状态：adb 报 connected 可能只是 TCP 通
+// （设备其实在等授权确认）。lookupPort 是要查状态的端口，contextPort 是
+// 原始发现端口（after-fix 成功提示里引用）。
+void WirelessFixService::resolveConnectedState(quint16 lookupPort, int resolveMode, quint16 contextPort)
+{
+    adbExec(QStringList() << QStringLiteral("devices"), QString(),
+            [this, lookupPort, resolveMode, contextPort](qsc::AdbProcess::ADB_EXEC_RESULT r,
+                                                         qsc::AdbProcess *adb) {
+        QString state;
+        if (r == qsc::AdbProcess::AER_SUCCESS_EXEC) {
+            const QString escaped = QRegularExpression::escape(m_ip);
+            const QRegularExpression reg(
+                QString("(%1):%2\\s+(\\S+)").arg(escaped).arg(lookupPort),
+                QRegularExpression::CaseInsensitiveOption);
+            QRegularExpressionMatch m = reg.match(adb->getStdOut());
+            if (m.hasMatch()) {
+                state = m.captured(1);
+            }
+        }
+        const QString lookupAddr = QString("%1:%2").arg(m_ip).arg(lookupPort);
+        if (state == QLatin1String("device")) {
+            // 真正可用
+            if (resolveMode == ResolveAfterFix) {
+                emitSuccess(true, m_ip + QStringLiteral(":5555"), contextPort,
+                            QStringLiteral("fixed"));
+            } else if (lookupPort == 5555) {
+                emitSuccess(true, lookupAddr, contextPort,
+                            m_currentVia.isEmpty() ? QStringLiteral("connect") : m_currentVia);
+            } else {
+                stepFixTo5555(contextPort);
+            }
+            return;
+        }
+        if (state == QLatin1String("unauthorized")) {
+            // 设备在等用户点授权确认：终态，不再重扫（避免反复弹框/独占任务槽）
+            emitFailure(QStringLiteral("waiting for authorization on %1, please confirm on the device")
+                            .arg(lookupAddr));
+            return;
+        }
+        // offline / 不在列表：当作连接失败处理
+        if (resolveMode == ResolveDirect5555) {
+            appendStep(QStringLiteral("5555 not reachable, scanning"));
+            stepScan(m_scanFrom);
+        } else if (resolveMode == ResolveFoundPort) {
+            appendStep(QStringLiteral("connect %1 failed, resume scan from %2")
+                           .arg(lookupPort).arg(lookupPort + 1));
+            adbExec(QStringList() << QStringLiteral("disconnect") << lookupAddr, QString(),
+                    [this, lookupPort](qsc::AdbProcess::ADB_EXEC_RESULT, qsc::AdbProcess *) {
+                stepScan(lookupPort + 1);
+            }, 5000);
+        } else { // ResolveAfterFix
+            emitSuccess(false, QString("%1:%2").arg(m_ip).arg(contextPort), contextPort,
+                        QStringLiteral("5555-connect-failed"));
+        }
+    });
+}
+
+// connect 挂起期间的授权探测：设备若弹出授权框，adb devices 会出现
+// unauthorized 状态——立即终止（杀掉挂起的 connect），返回终态提示，
+// 不再重扫，避免反复向手机刷授权弹框并独占任务槽
+void WirelessFixService::pollAuthPending(qsc::AdbProcess *connectAdb,
+                                         const std::function<void()> &abortAuth, quint16 port)
+{
+    auto *pollTimer = new QTimer(connectAdb); // 挂在 connect 进程上，随其销毁
+    const auto polls = std::make_shared<int>(0);
+    const QPointer<QTimer> timerGuard(pollTimer);
+    connect(pollTimer, &QTimer::timeout, this,
+            [this, connectAdb, abortAuth, port, polls, timerGuard]() {
+        if (!timerGuard || *polls >= 3) {
+            if (timerGuard) {
+                timerGuard->stop();
+            }
+            return;
+        }
+        ++(*polls);
+        adbExec(QStringList() << QStringLiteral("devices"), QString(),
+                [this, connectAdb, abortAuth, port, timerGuard](qsc::AdbProcess::ADB_EXEC_RESULT r,
+                                                               qsc::AdbProcess *adb) {
+            adb->deleteLater();
+            if (!m_running || r != qsc::AdbProcess::AER_SUCCESS_EXEC || !timerGuard) {
+                return;
+            }
+            const QString escaped = QRegularExpression::escape(m_ip);
+            const QRegularExpression reg(
+                QString("(%1):%2\\s+unauthorized").arg(escaped).arg(port),
+                QRegularExpression::CaseInsensitiveOption);
+            if (reg.match(adb->getStdOut()).hasMatch()) {
+                timerGuard->stop();
+                appendStep(QStringLiteral("device waiting for authorization, aborting"));
+                connectAdb->kill(); // 杀掉挂起的 connect；emit 单发保护防双回调
+                abortAuth();
+            }
+        }, 4000);
+    });
+    pollTimer->start(4000);
+}
+
 void WirelessFixService::stepScan(int resumeFrom)
 {
+    if (checkDeadline()) {
+        return;
+    }
     appendStep(QStringLiteral("scan %1-%2").arg(resumeFrom).arg(m_scanTo));
     auto *scanner = new PortScanner(m_ip, resumeFrom, m_scanTo, this);
     connect(scanner, &PortScanner::finished, this, [this, scanner, resumeFrom]() {
@@ -292,29 +410,82 @@ void WirelessFixService::stepScan(int resumeFrom)
 
 void WirelessFixService::stepConnectFoundPort(quint16 port)
 {
+    if (checkDeadline()) {
+        return;
+    }
+    if (++m_connectAttempts > kMaxConnectAttempts) {
+        emitFailure(QStringLiteral("%1 connect attempts all failed on unresponsive ports, giving up")
+                        .arg(kMaxConnectAttempts));
+        return;
+    }
     const QString addr = QString("%1:%2").arg(m_ip).arg(port);
     appendStep(QStringLiteral("adb connect %1").arg(addr));
-    adbExec(QStringList() << QStringLiteral("connect") << addr, QString(),
-            [this, port, addr](qsc::AdbProcess::ADB_EXEC_RESULT r, qsc::AdbProcess *adb) {
-        if (r == qsc::AdbProcess::AER_SUCCESS_EXEC && isConnectSuccess(adb->getStdOut())) {
-            if (port == 5555) {
-                emitSuccess(true, addr, port, QStringLiteral("connect"));
-                return;
-            }
-            stepFixTo5555(port);
+    m_currentVia = QStringLiteral("connect");
+
+    // 手动管理 connect 进程生命周期：授权探测/超时要能杀掉挂起的 connect
+    auto *adb = new qsc::AdbProcess(this);
+    const auto done = std::make_shared<bool>(false);
+    const auto resolveAfter = [this, adb, done, port, addr](qsc::AdbProcess::ADB_EXEC_RESULT r,
+                                                            const QString &out) {
+        if (*done) {
             return;
         }
-        // TCP 通但 adb connect 失败（offline）：disconnect 后从下一端口续扫
-        appendStep(QStringLiteral("connect %1 failed, resume scan from %2").arg(port).arg(port + 1));
-        adbExec(QStringList() << QStringLiteral("disconnect") << addr, QString(),
-                [this, port](qsc::AdbProcess::ADB_EXEC_RESULT, qsc::AdbProcess *) {
-            stepScan(port + 1);
-        }, 5000);
+        *done = true;
+        adb->deleteLater();
+        if (r == qsc::AdbProcess::AER_SUCCESS_EXEC && isConnectSuccess(out)) {
+            resolveConnectedState(port, ResolveFoundPort, port);
+            return;
+        }
+        // 失败后补一次授权探测（弹框可能刚出现）：unauthorized 即终态
+        adbExec(QStringList() << QStringLiteral("devices"), QString(),
+                [this, port, addr](qsc::AdbProcess::ADB_EXEC_RESULT dr, qsc::AdbProcess *dadb) {
+            if (dr == qsc::AdbProcess::AER_SUCCESS_EXEC) {
+                const QString escaped = QRegularExpression::escape(m_ip);
+                const QRegularExpression reg(
+                    QString("(%1):%2\\s+unauthorized").arg(escaped).arg(port),
+                    QRegularExpression::CaseInsensitiveOption);
+                if (reg.match(dadb->getStdOut()).hasMatch()) {
+                    emitFailure(QStringLiteral("waiting for authorization on %1, please confirm on the device")
+                                    .arg(addr));
+                    return;
+                }
+            }
+            appendStep(QStringLiteral("connect %1 failed, resume scan from %2").arg(port).arg(port + 1));
+            adbExec(QStringList() << QStringLiteral("disconnect") << addr, QString(),
+                    [this, port](qsc::AdbProcess::ADB_EXEC_RESULT, qsc::AdbProcess *) {
+                stepScan(port + 1);
+            }, 5000);
+        });
+    };
+    connect(adb, &qsc::AdbProcess::adbProcessResult, this,
+            [resolveAfter, adb](qsc::AdbProcess::ADB_EXEC_RESULT r) {
+        if (r == qsc::AdbProcess::AER_SUCCESS_START) {
+            return;
+        }
+        resolveAfter(r, adb->getStdOut());
     });
+    auto *watchdog = new QTimer(adb);
+    watchdog->setSingleShot(true);
+    connect(watchdog, &QTimer::timeout, this, [resolveAfter, adb, watchdog]() {
+        watchdog->stop();
+        adb->kill(); // 挂起的 connect 按 adb 超时失败处理
+        resolveAfter(qsc::AdbProcess::AER_ERROR_EXEC, QString());
+    });
+    watchdog->start(15000);
+    adb->execute(QString(), QStringList() << QStringLiteral("connect") << addr);
+
+    // 挂起期间轮询授权状态，等授权确认时尽早终止
+    pollAuthPending(adb, [this, port, addr]() {
+        emitFailure(QStringLiteral("waiting for authorization on %1, please confirm on the device")
+                        .arg(addr));
+    }, port);
 }
 
 void WirelessFixService::stepFixTo5555(quint16 foundPort)
 {
+    if (checkDeadline()) {
+        return;
+    }
     const QString serial = QString("%1:%2").arg(m_ip).arg(foundPort);
     appendStep(QStringLiteral("tcpip 5555 on %1").arg(serial));
     adbExec(QStringList() << QStringLiteral("tcpip") << QStringLiteral("5555"), serial,
@@ -333,11 +504,16 @@ void WirelessFixService::stepFixTo5555(quint16 foundPort)
 
 void WirelessFixService::stepConnect5555(quint16 foundPort)
 {
+    if (checkDeadline()) {
+        return;
+    }
     appendStep(QStringLiteral("connect %1:5555 after fix").arg(m_ip));
+    m_currentVia = QStringLiteral("fixed");
     adbExec(QStringList() << QStringLiteral("connect") << (m_ip + QStringLiteral(":5555")), QString(),
             [this, foundPort](qsc::AdbProcess::ADB_EXEC_RESULT r, qsc::AdbProcess *adb) {
         if (r == qsc::AdbProcess::AER_SUCCESS_EXEC && isConnectSuccess(adb->getStdOut())) {
-            emitSuccess(true, m_ip + QStringLiteral(":5555"), foundPort, QStringLiteral("fixed"));
+            // 校验真实状态： unauthorized（5555 授权框没人点）按等授权终态返回
+            resolveConnectedState(5555, ResolveAfterFix, foundPort);
             return;
         }
         emitSuccess(false, QString("%1:%2").arg(m_ip).arg(foundPort), foundPort,
@@ -347,6 +523,9 @@ void WirelessFixService::stepConnect5555(quint16 foundPort)
 
 void WirelessFixService::emitSuccess(bool fixed, const QString &serial, quint16 foundPort, const QString &via)
 {
+    if (!m_running) {
+        return; // 授权探测等分支已结束流程，防双发
+    }
     QJsonObject out;
     out.insert("ok", true);
     out.insert("connected", true);
@@ -362,6 +541,9 @@ void WirelessFixService::emitSuccess(bool fixed, const QString &serial, quint16 
 
 void WirelessFixService::emitFailure(const QString &error)
 {
+    if (!m_running) {
+        return; // 授权探测等分支已结束流程，防双发
+    }
     QJsonObject out;
     out.insert("ok", false);
     out.insert("connected", false);
