@@ -62,7 +62,22 @@ CLI 输出全部走 stdout，可安全重定向/脚本化。
 （列设备、连接、装 apk、修端口……）暴露给 AI 助手调用。CLI/MCP/GUI 是同一
 二进制的三种互斥运行模式。
 
-完整接口文档（CLI 全部命令、MCP 工具参数与返回值、客户端接入配置）：
+### HTTP API 模式（REST 服务）
+
+`QtScrcpy http [--port N]` 以 REST 服务形式对局域网内其它程序/机器开放——
+核心是无线 adb **端口发现+修复到 5555** 全流程（adb mDNS → 单播 mDNS →
+5555 → 扫描 30000-65535 → 连接 → 修复）：
+
+```bash
+curl http://<host>:28080/health
+curl http://<host>:28080/devices
+curl -X POST http://<host>:28080/fix-port -d '{"ip": "192.168.5.132"}'
+curl -X POST http://<host>:28080/connect -d '{"address": "192.168.5.132"}'
+```
+
+响应均为 JSON，带 CORS 头；无鉴权，请勿暴露到公网。
+
+完整接口文档（CLI 全部命令、MCP 工具、HTTP 路由参数与返回值、客户端接入配置）：
 [docs/MCP_API.md](docs/MCP_API.md)
 
 ### Device Manager 页（无线设备管理）

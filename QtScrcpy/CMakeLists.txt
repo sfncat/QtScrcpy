@@ -235,6 +235,20 @@ set(QC_MCP_SOURCES
 )
 source_group(mcp FILES ${QC_MCP_SOURCES})
 
+# wirelessfix (无线设备端口修复完整流程，GUI Add 与 HTTP fix-port 共用)
+set(QC_WIRELESSFIX_SOURCES
+    wirelessfix/wirelessfix.h
+    wirelessfix/wirelessfix.cpp
+)
+source_group(wirelessfix FILES ${QC_WIRELESSFIX_SOURCES})
+
+# http (`QtScrcpy http` HTTP API 服务)
+set(QC_HTTP_SOURCES
+    http/httpservice.h
+    http/httpservice.cpp
+)
+source_group(http FILES ${QC_HTTP_SOURCES})
+
 # util
 set(QC_UTIL_SOURCES
     util/config.h
@@ -318,6 +332,8 @@ set(QC_PROJECT_SOURCES
     ${QC_CLI_SOURCES}
     ${QC_BATCHINSTALL_SOURCES}
     ${QC_MCP_SOURCES}
+    ${QC_WIRELESSFIX_SOURCES}
+    ${QC_HTTP_SOURCES}
     ${QC_PLANTFORM_SOURCES}
     ${QC_AUDIO_SOURCES}
 )

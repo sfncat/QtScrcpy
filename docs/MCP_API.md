@@ -1,14 +1,15 @@
-# QtScrcpy 接口文档：CLI 与 MCP
+# QtScrcpy 接口文档：CLI、MCP 与 HTTP API
 
-同一个 `QtScrcpy` 二进制支持三种互斥的运行模式，通过第一个参数区分：
+同一个 `QtScrcpy` 二进制支持四种互斥的运行模式，通过第一个参数区分：
 
 | 模式 | 启动方式 | 用途 |
 |------|----------|------|
 | GUI | `QtScrcpy`（无参数） | 图形界面，设备管理与投屏 |
 | CLI | `QtScrcpy cli <command> [options]` | 脚本/命令行操作设备 |
 | MCP | `QtScrcpy mcp` | stdio JSON-RPC 服务器，供 AI 客户端调用 |
+| HTTP | `QtScrcpy http [--port N] [--adb path]` | REST 服务，供其它程序/局域网调用 |
 
-CLI/MCP 模式不创建 GUI，可在无显示环境（SSH、CI）下运行。
+CLI/MCP/HTTP 模式不创建 GUI，可在无显示环境（SSH、CI）下运行。
 
 ---
 
@@ -205,7 +206,94 @@ $ QtScrcpy mcp
 
 ---
 
-## 三、GUI 的接口约定
+## 三、HTTP API（服务模式）
+
+### 启动
+
+```bash
+QtScrcpy http                    # 监听 0.0.0.0:28080
+QtScrcpy http --port 8080        # 指定端口
+QtScrcpy http --adb /usr/bin/adb # 覆盖 adb 路径
+```
+
+典型部署：在常开机器上后台运行，局域网内其它程序/脚本调用它完成无线 adb
+设备接入（发现端口并修复到 5555），无需各自装 adb。
+
+- 响应均为 `application/json`，带 `Access-Control-Allow-Origin: *`（浏览器可直接调用）
+- `Connection: close`，一请求一连接
+- 无鉴权，请勿暴露到公网
+
+### 路由
+
+#### GET /health
+
+```json
+{"ok": true, "service": "QtScrcpy HTTP API", "version": "1.0"}
+```
+
+#### GET /devices
+
+```json
+{"ok": true, "count": 2, "devices": [
+  {"serial": "192.168.5.132:5555", "state": "device"},
+  {"serial": "2SX0224406002807", "state": "device"}
+]}
+```
+
+#### POST /connect
+
+body：`{"address": "192.168.5.132"}`（不带端口默认 5555）
+
+```json
+{"connected": true, "address": "192.168.5.132:5555", "stdout": "connected to 192.168.5.132:5555"}
+```
+
+#### POST /fix-port（核心服务）
+
+无线设备端口发现+修复全流程，按 docs/ADB_PORT.md 决策顺序执行：
+已连接检查 → adb mDNS → 单播 mDNS → 连 5555 → 扫描 30000-65535 →
+连接实际端口 → `tcpip 5555` 修复 → 验证 5555。全程异步，扫描最坏情况
+约 30-60s，客户端请设置足够超时。
+
+body：
+
+| 参数 | 类型 | 说明 |
+|------|------|------|
+| `ip` | string | 设备 IP，必填 |
+| `scanFrom` | int | 可选，扫描下界，默认 30000 |
+| `scanTo` | int | 可选，扫描上界，默认 65535 |
+
+成功（200）：
+
+```json
+{"ok": true, "connected": true, "fixed": true, "serial": "192.168.5.132:5555",
+ "foundPort": 39547, "via": "fixed", "steps": ["check adb devices", ...]}
+```
+
+- `fixed`：是否成功把端口修回 5555（设备不支持 tcpip 时为 false，
+  `serial` 给出当前可用的实际端口）
+- `via`：`already-connected`（本来就连着）/ `port5555`（直接 5555 可用）/
+  `fixed`（扫描发现后修复成功）/ `tcpip-failed` 等回退原因
+- `steps`：每一步的执行记录，便于排查
+
+失败（502）：`{"ok": false, "connected": false, "error": "no open port found on ...", "steps": [...]}`
+设备正在等授权确认时 error 为 `waiting for authorization on <ip>:<port>, please confirm on the device`。
+
+并发：同一时刻只允许一个 fix-port 任务（单飞行），进行中再请求返回
+409 `{"error": "a fix-port task is already running, try later"}`。
+
+### 调用示例
+
+```bash
+curl http://192.168.5.222:28080/health
+curl http://192.168.5.222:28080/devices
+curl -X POST http://192.168.5.222:28080/fix-port -H "Content-Type: application/json" \
+     -d '{"ip": "192.168.5.132"}'
+```
+
+---
+
+## 四、GUI 的接口约定
 
 GUI 模式没有 IPC/API 接口，但以下环境变量影响所有模式：
 

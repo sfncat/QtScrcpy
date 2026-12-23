@@ -20,6 +20,7 @@
 #include "singleinstance.h"
 #include "cli/cliengine.h"
 #include "mcp/mcp_server.h"
+#include "http/httpservice.h"
 
 static Dialog *g_mainDlg = Q_NULLPTR;
 static QtMessageHandler g_oldMessageHandler = Q_NULLPTR;
@@ -91,8 +92,8 @@ int main(int argc, char *argv[])
     }
 #endif
 
-    // CLI / MCP 分发：无 GUI 模式在 QApplication 创建之前返回（两种模式各自
-    // 自建 QCoreApplication，与 GUI 事件循环互斥）。
+    // CLI / MCP / HTTP 分发：无 GUI 模式在 QApplication 创建之前返回（三种模式
+    // 各自自建 QCoreApplication，与 GUI 事件循环互斥）。
     if (argc > 1) {
         const QString subCmd = QString::fromLocal8Bit(argv[1]).toLower();
         if ("cli" == subCmd) {
@@ -101,6 +102,10 @@ int main(int argc, char *argv[])
         }
         if ("mcp" == subCmd) {
             return runMcp(argc, argv);
+        }
+        if ("http" == subCmd) {
+            // 剥掉 "http" 子命令，runHttp 只认选项（--port/--adb）
+            return runHttp(argc - 1, argv + 1);
         }
     }
 

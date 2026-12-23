@@ -62,8 +62,24 @@ All CLI output goes to stdout and is safe to redirect/script.
 tools (list devices, connect, install apk, fix port...) so AI assistants can
 drive them. CLI/MCP/GUI are mutually exclusive modes of one binary.
 
-Full interface reference (all CLI commands, MCP tools with parameters and
-return values, client config): [docs/MCP_API.md](docs/MCP_API.md)
+### HTTP API mode (REST service)
+
+`QtScrcpy http [--port N]` runs a REST service for other programs / machines on
+the LAN — mainly the wireless adb **port discovery + fix-to-5555 pipeline**
+(adb mDNS → unicast mDNS → port 5555 → scan 30000-65535 → connect → fix):
+
+```bash
+curl http://<host>:28080/health
+curl http://<host>:28080/devices
+curl -X POST http://<host>:28080/fix-port -d '{"ip": "192.168.5.132"}'
+curl -X POST http://<host>:28080/connect -d '{"address": "192.168.5.132"}'
+```
+
+Responses are JSON with CORS enabled; no auth — do not expose to the public
+internet.
+
+Full interface reference (all CLI commands, MCP tools, HTTP routes with
+parameters and return values, client config): [docs/MCP_API.md](docs/MCP_API.md)
 
 ### Device Manager tab (wireless device management)
 
