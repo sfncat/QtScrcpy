@@ -18,6 +18,8 @@
 #include "dialog.h"
 #include "mousetap/mousetap.h"
 #include "singleinstance.h"
+#include "cli/cliengine.h"
+#include "mcp/mcp_server.h"
 
 static Dialog *g_mainDlg = Q_NULLPTR;
 static QtMessageHandler g_oldMessageHandler = Q_NULLPTR;
@@ -26,6 +28,18 @@ void installTranslator();
 
 static QtMsgType g_msgType = QtInfoMsg;
 QtMsgType covertLogLevel(const QString &logLevel);
+
+// MCP stdio server（in-process 模式）：无 GUI 的 QCoreApplication，与 GUI 互斥
+static int runMcp(int argc, char *argv[])
+{
+    QCoreApplication app(argc, argv);
+    app.setApplicationName(QStringLiteral("QtScrcpy MCP"));
+    app.setOrganizationName(QStringLiteral("QtScrcpy"));
+
+    mcp::Server server;
+    server.start();
+    return app.exec();
+}
 
 int main(int argc, char *argv[])
 {
@@ -76,6 +90,19 @@ int main(int argc, char *argv[])
         qputenv("QTSCRCPY_SERVER_PATH", "../../../QtScrcpy/QtScrcpyCore/src/third_party/scrcpy-server");
     }
 #endif
+
+    // CLI / MCP 分发：无 GUI 模式在 QApplication 创建之前返回（两种模式各自
+    // 自建 QCoreApplication，与 GUI 事件循环互斥）。
+    if (argc > 1) {
+        const QString subCmd = QString::fromLocal8Bit(argv[1]).toLower();
+        if ("cli" == subCmd) {
+            // 剥掉 "cli" 子命令，runCli 收到的 argv 与直接调用 CLI 一致
+            return runCli(argc - 1, argv + 1);
+        }
+        if ("mcp" == subCmd) {
+            return runMcp(argc, argv);
+        }
+    }
 
     g_msgType = covertLogLevel(Config::getInstance().getLogLevel());
 

@@ -277,6 +277,52 @@ Mac OS 平台，你可以直接使用我编译好的可执行程序:
 4. 发现了 Scrcpy，决定用新的技术栈（C++ + Qt + Opengl + FFmpeg）进行复刻
 
 
+## 新功能（本 fork）
+
+本 fork 在上游 QtScrcpy 基础上增加了四项能力：
+
+### CLI 模式
+
+同一个二进制以 `cli` 子命令调用时即为命令行工具（不启动 GUI，改用
+`QCoreApplication`）：
+
+```
+QtScrcpy.exe cli devices                      # 列出 adb 设备
+QtScrcpy.exe cli connect 192.168.1.10:5555   # 连接无线设备
+QtScrcpy.exe cli install app.apk [serial...]  # 安装 apk（不指定 serial 则装全部设备）
+QtScrcpy.exe cli fix-port 192.168.1.10:5555  # 修正无线 adb 端口
+QtScrcpy.exe cli help                        # 完整用法
+```
+
+全局选项 `--adb <path>` 可覆盖配置中的 adb 路径。
+
+### MCP 模式
+
+Model Context Protocol（MCP）stdio server，AI 客户端可通过 JSON-RPC
+协议控制设备。两个入口，与 GUI 互斥：
+
+- 进程内：`QtScrcpy.exe mcp`
+- 独立二进制：`QtScrcpyMcp.exe`（单独构建目标）
+
+暴露的工具：`list_devices`、`wireless_connect`、`fix_port`、
+`batch_install_apk`、`start_mirroring`、`stop_mirroring`。
+
+### 无线设备管理
+
+GUI 右侧页签新增「设备管理」页：
+
+- 枚举无线设备（`adb devices`，过滤出 `ip:port` 形态 serial）
+- 逐台端口归一：支持固定端口的设备执行 `adb tcpip 5555`；不支持的
+  设备从 serial 解析当前实际端口并经 TCP connect 确认，记录到设备端口表
+- 支持多选，选中的设备按顺序逐台修正
+
+### 批量安装 APK
+
+- GUI：选择 apk 文件 + 多选设备，逐台进度显示
+- CLI：`cli install <apk> [serial...]`
+- MCP：`batch_install_apk` 工具（`apkPath` + `serials[]`）
+- 并发上限（默认 2）避免 adb 卡死
+
 ## 编译
 尽量提供了所有依赖资源，方便傻瓜式编译。
 
@@ -287,6 +333,10 @@ Mac OS 平台，你可以直接使用我编译好的可执行程序:
 2. 克隆该项目：`git clone --recurse-submodules git@github.com:barry-ran/QtScrcpy.git`
 3. Windows 使用 QtCreator 打开项目下 CMakeLists.txt 并编译 Release
 4. Linux 用终端执行  `./ci/linux/build_for_linux.sh "Release"`
+   本 fork 另附现成脚本：
+   - Windows（MinGW 工具链，cmake + aqtinstall 由 uv 项目管理）：
+     `bash ci/build_win_mingw.sh`（Qt SDK 自动下载到 `.qt/`）
+   - Linux（经 WSL2）：`bash ci/build_linux_wsl.sh`（自动装 cmake/g++/Qt5）
 注：编译结果位于 `output/x64/Release` 中
 
 #### Arch Linux

@@ -1,7 +1,11 @@
 #include <QDebug>
 #include <Windows.h>
 #include <dwmapi.h>
+// #pragma comment(lib,...) 是 MSVC 专有；MinGW 下 dwmapi 由 Windows.h
+// 自动链接（mingw-w64 的 winuser.h 已带 Dwmapi.lib 链接指令），这里不处理
+#ifdef _MSC_VER
 #pragma comment(lib, "dwmapi")
+#endif
 
 #include "winutils.h"
 
@@ -11,9 +15,13 @@ enum : WORD
     DwmwaUseImmersiveDarkModeBefore20h1 = 19
 };
 
-WinUtils::WinUtils(){};
+WinUtils::WinUtils()
+{
+}
 
-WinUtils::~WinUtils(){};
+WinUtils::~WinUtils()
+{
+}
 
 // Set dark border to window
 // Reference: qt/qtbase.git/tree/src/plugins/platforms/windows/qwindowswindow.cpp

@@ -12,8 +12,10 @@
 #include <QHBoxLayout>
 #include <QGuiApplication>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QComboBox>
 #include <QLineEdit>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QRandomGenerator>
 #include <QRegularExpression>
@@ -35,6 +37,9 @@
 #include "ui_dialog.h"
 #include "videoform.h"
 #include "../groupcontroller/groupcontroller.h"
+#include "../devicemanage/devicemanager.h"
+#include "../batchinstall/batchinstaller.h"
+#include "../cli/portfixer.h"
 
 #ifdef Q_OS_WIN32
 #include "../util/winutils.h"
@@ -209,6 +214,92 @@ Dialog::Dialog(QWidget *parent) : QWidget(parent), ui(new Ui::Widget)
 
     connect(&qsc::IDeviceManage::getInstance(), &qsc::IDeviceManage::deviceConnected, this, &Dialog::onDeviceConnected);
     connect(&qsc::IDeviceManage::getInstance(), &qsc::IDeviceManage::deviceDisconnected, this, &Dialog::onDeviceDisconnected);
+
+    // ---- 设备管理页 ----
+    // DeviceManager 异步枚举无线设备（adb devices -> 过滤 ip:port -> 逐台 tcpip 5555 / 端口扫描）
+    connect(&DeviceManager::instance(), &DeviceManager::wirelessDevicesEnumerated,
+            this, [this](const QStringList &devices) {
+                m_wirelessDeviceList->clear();
+                for (const QString &serial : devices) {
+                    m_wirelessDeviceList->addItem(serial);
+                }
+                m_fixSelectedDevicePortBtn->setEnabled(m_wirelessDeviceList->count() > 0);
+                m_batchInstallBtn->setEnabled(m_wirelessDeviceList->count() > 0);
+                if (devices.isEmpty()) {
+                    m_installStatusLabel->setText(tr("no wireless device"));
+                }
+                outLog(QString("wireless devices: %1").arg(devices.size()), false);
+            });
+    connect(&DeviceManager::instance(), &DeviceManager::devicePortResolved,
+            this, [this](const QString &serial, quint16 port) {
+                // 列表项文本形如 "192.168.1.5:5555"，端口确认后回显 "(port 5555)"
+                const int count = m_wirelessDeviceList->count();
+                for (int i = 0; i < count; ++i) {
+                    QListWidgetItem *item = m_wirelessDeviceList->item(i);
+                    if (item && item->text().startsWith(serial)) {
+                        item->setText(QString("%1 (port %2)").arg(serial).arg(port));
+                        break;
+                    }
+                }
+                outLog(QString("port resolved: %1 -> %2").arg(serial).arg(port), false);
+            });
+    connect(&DeviceManager::instance(), &DeviceManager::allDevicesProcessed,
+            this, [this]() {
+                outLog(tr("all wireless devices processed"), false);
+            });
+
+    // 批量安装：BathInstaller 并发执行 adb install，进度条 + 状态标签实时刷新
+    m_batchInstaller = new BatchInstaller(this);
+    m_batchInstaller->setMaxConcurrency(2);
+    connect(m_batchInstaller, &BatchInstaller::deviceFinished,
+            this, [this](const QString &serial, bool success, const QString &output) {
+                outLog(QString("%1 install %2: %3")
+                           .arg(serial)
+                           .arg(success ? tr("ok") : tr("failed"))
+                           .arg(output.trimmed().isEmpty()
+                                    ? QString()
+                                    : output.trimmed().split('\n').last()), false);
+            });
+    connect(m_batchInstaller, &BatchInstaller::progressChanged,
+            this, [this](int done, int total) {
+                if (total > 0) {
+                    m_installProgress->setRange(0, total);
+                    m_installProgress->setValue(done);
+                    m_installStatusLabel->setText(tr("%1/%2 devices done").arg(done).arg(total));
+                }
+            });
+    connect(m_batchInstaller, &BatchInstaller::finished,
+            this, [this](const BatchInstaller::BatchResult &result) {
+                m_batchInstallBtn->setEnabled(true);
+                m_installStatusLabel->setText(
+                    tr("done: %1 success, %2 failed, %3 total")
+                        .arg(result.successCount).arg(result.failCount).arg(result.total));
+                outLog(QString("batch install finished: success=%1 fail=%2 total=%3")
+                           .arg(result.successCount).arg(result.failCount).arg(result.total), false);
+            });
+
+    // 逐台修正端口：PortFixer（tcpip 5555 失败则探测实际端口）
+    m_portFixer = new PortFixer(this);
+    connect(m_portFixer, &PortFixer::finished,
+            this, [this](bool success, const QString &message) {
+                outLog(QString("fix port %1: %2").arg(success ? tr("ok") : tr("failed")).arg(message), false);
+                if (!m_pendingFixSerials.isEmpty()) {
+                    // 还有选中的设备要修正，继续队列
+                    fixNextDevicePort();
+                    return;
+                }
+                m_fixSelectedDevicePortBtn->setEnabled(true);
+                on_updateDevice_clicked();
+            });
+
+    connect(m_refreshWirelessDevicesBtn, &QPushButton::clicked,
+            this, &Dialog::on_refreshWirelessDevices_clicked);
+    connect(m_fixSelectedDevicePortBtn, &QPushButton::clicked,
+            this, &Dialog::on_fixSelectedDevicePort_clicked);
+    connect(m_selectApkFileBtn, &QPushButton::clicked,
+            this, &Dialog::on_selectApkFile_clicked);
+    connect(m_batchInstallBtn, &QPushButton::clicked,
+            this, &Dialog::on_batchInstallApk_clicked);
 }
 
 Dialog::~Dialog()
@@ -331,6 +422,48 @@ void Dialog::initUI()
     configTabs->addTab(startConfigPage, tr("Start Config"));
     configTabs->addTab(advancedDisplayPage, tr("Advanced Display"));
     configTabs->addTab(advancedConfigPage, tr("Advanced Config"));
+
+    // 设备管理页：无线设备列表 + 逐台修正端口 + 批量安装 apk
+    auto *deviceManagePage = new QWidget(configTabs);
+    auto *deviceManageLayout = new QVBoxLayout(deviceManagePage);
+    deviceManageLayout->setContentsMargins(0, 0, 0, 0);
+
+    auto *wirelessGroup = new QGroupBox(tr("Wireless devices"), deviceManagePage);
+    auto *wirelessLayout = new QVBoxLayout(wirelessGroup);
+    m_wirelessDeviceList = new QListWidget(wirelessGroup);
+    m_wirelessDeviceList->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    wirelessLayout->addWidget(m_wirelessDeviceList);
+    auto *fixPortRow = new QHBoxLayout();
+    m_refreshWirelessDevicesBtn = new QPushButton(tr("Refresh"), wirelessGroup);
+    m_fixSelectedDevicePortBtn = new QPushButton(tr("Fix port of selected device"), wirelessGroup);
+    m_fixSelectedDevicePortBtn->setEnabled(false);
+    fixPortRow->addWidget(m_refreshWirelessDevicesBtn);
+    fixPortRow->addWidget(m_fixSelectedDevicePortBtn);
+    wirelessLayout->addLayout(fixPortRow);
+    deviceManageLayout->addWidget(wirelessGroup);
+
+    auto *installGroup = new QGroupBox(tr("Batch install APK"), deviceManagePage);
+    auto *installLayout = new QFormLayout(installGroup);
+    m_apkFileEdit = new QLineEdit(installGroup);
+    m_apkFileEdit->setPlaceholderText(tr("not selected"));
+    m_selectApkFileBtn = new QPushButton(tr("Select APK file..."), installGroup);
+    auto *apkRow = new QHBoxLayout();
+    apkRow->addWidget(m_apkFileEdit, 1);
+    apkRow->addWidget(m_selectApkFileBtn);
+    installLayout->addRow(tr("APK"), apkRow);
+    m_batchInstallBtn = new QPushButton(tr("Install to selected devices"), installGroup);
+    m_batchInstallBtn->setEnabled(false);
+    installLayout->addRow(m_batchInstallBtn);
+    m_installProgress = new QProgressBar(installGroup);
+    m_installProgress->setRange(0, 100);
+    m_installProgress->setValue(0);
+    installLayout->addRow(tr("Progress"), m_installProgress);
+    m_installStatusLabel = new QLabel(tr("no device selected"), installGroup);
+    installLayout->addRow(tr("Status"), m_installStatusLabel);
+    deviceManageLayout->addWidget(installGroup);
+    deviceManageLayout->addStretch();
+
+    configTabs->addTab(deviceManagePage, tr("Device Manager"));
     configTabs->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     ui->verticalLayout_6->addWidget(configTabs);
 
@@ -1508,6 +1641,89 @@ void Dialog::on_updateNameBtn_clicked()
         qDebug() << "Update OK!";
     } else {
         qWarning() << "No device is connected!";
+    }
+}
+
+// ---- 设备管理页 ----
+void Dialog::on_refreshWirelessDevices_clicked()
+{
+    outLog(tr("enumerate wireless devices..."), false);
+    DeviceManager::instance().clearPortTable();
+    DeviceManager::instance().enumerateWirelessDevices();
+}
+
+void Dialog::on_fixSelectedDevicePort_clicked()
+{
+    const QList<QListWidgetItem *> items = m_wirelessDeviceList->selectedItems();
+    if (items.isEmpty()) {
+        qWarning() << "No wireless device selected!";
+        return;
+    }
+    // 列表项文本可能带 " (port N)" 后缀，取空格前的 serial 部分
+    // 多选时全部入队，逐台修正（PortFixer 一次只处理一台）
+    m_pendingFixSerials.clear();
+    for (QListWidgetItem *item : items) {
+        m_pendingFixSerials << item->text().split(' ').first();
+    }
+    m_fixSelectedDevicePortBtn->setEnabled(false);
+    outLog(QString("fix port of %1 device(s)...").arg(m_pendingFixSerials.size()), false);
+    fixNextDevicePort();
+}
+
+void Dialog::fixNextDevicePort()
+{
+    if (m_pendingFixSerials.isEmpty()) {
+        return;
+    }
+    const QString serial = m_pendingFixSerials.takeFirst();
+    outLog(QString("fix port of %1...").arg(serial), false);
+    m_portFixer->fixPort(serial);
+}
+
+void Dialog::on_selectApkFile_clicked()
+{
+    const QString path = QFileDialog::getOpenFileName(this, tr("Select APK file"), QString(),
+                                                      tr("APK files (*.apk)"));
+    if (path.isEmpty()) {
+        return;
+    }
+    m_apkFileEdit->setText(path);
+    m_batchInstallBtn->setEnabled(!m_wirelessDeviceList->selectedItems().isEmpty());
+}
+
+void Dialog::on_batchInstallApk_clicked()
+{
+    if (m_apkFileEdit->text().trimmed().isEmpty()) {
+        qWarning() << "No APK file selected!";
+        return;
+    }
+    QStringList serials;
+    const QList<QListWidgetItem *> items = m_wirelessDeviceList->selectedItems();
+    if (items.isEmpty()) {
+        qWarning() << "No device selected!";
+        return;
+    }
+    for (QListWidgetItem *item : items) {
+        serials << item->text().split(' ').first();
+    }
+
+    m_batchInstallBtn->setEnabled(false);
+    m_installProgress->setRange(0, serials.size());
+    m_installProgress->setValue(0);
+    m_installStatusLabel->setText(tr("installing..."));
+    outLog(QString("batch install %1 to %2 devices...").arg(m_apkFileEdit->text()).arg(serials.size()),
+           false);
+    if (!m_batchInstaller->start(m_apkFileEdit->text().trimmed(), serials,
+                                 [this](int done, int total) {
+                                     if (total > 0) {
+                                         m_installProgress->setValue(done);
+                                     }
+                                 })) {
+        // 已在跑或参数无效：恢复按钮并给出反馈，避免静默无操作
+        m_batchInstallBtn->setEnabled(true);
+        m_installStatusLabel->setText(tr("batch install already running"));
+        outLog(tr("batch install already running"), false);
+        return;
     }
 }
 

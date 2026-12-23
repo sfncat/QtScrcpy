@@ -15,3 +15,16 @@ build-*
 userdata.ini
 Info_Mac.plist
 /ci/build_temp
+# 临时产物（工作流/调试脚本）
+.tmp/
+
+# Qt SDK（aqtinstall 构建依赖）
+.qt/
+
+# 构建产物（MCP 独立目标输出）
+QtScrcpy/output/
+
+# 本地构建目录
+build_win/
+build_win2/
+build_linux/

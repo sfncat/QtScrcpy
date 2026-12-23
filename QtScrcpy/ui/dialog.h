@@ -8,6 +8,8 @@
 #include <QSystemTrayIcon>
 #include <QListWidget>
 #include <QTimer>
+#include <QLabel>
+#include <QProgressBar>
 
 
 #include "adbprocess.h"
@@ -27,6 +29,8 @@ class QCheckBox;
 class QGroupBox;
 class QPushButton;
 class QSpinBox;
+class PortFixer;
+class BatchInstaller;
 class Dialog : public QWidget
 {
     Q_OBJECT
@@ -83,6 +87,14 @@ private slots:
     void on_refreshCameraBtn_clicked();
 
     void showIpEditMenu(const QPoint &pos);
+
+    // 设备管理页
+    void on_refreshWirelessDevices_clicked();
+    void on_fixSelectedDevicePort_clicked();
+    void on_selectApkFile_clicked();
+    void on_batchInstallApk_clicked();
+    /// 逐台修正选中设备的端口（队列驱动，多选时每台都会被修正）
+    void fixNextDevicePort();
 
 private:
     bool checkAdbRun();
@@ -149,6 +161,19 @@ private:
     quint32 m_prevBitRate = 2000000;
     int m_prevMaxSizeIndex = 0;
     QPointer<PresetConfigDialog> m_presetDialog;
+
+    // 设备管理页控件
+    QListWidget *m_wirelessDeviceList = nullptr;
+    QPushButton *m_refreshWirelessDevicesBtn = nullptr;
+    QPushButton *m_fixSelectedDevicePortBtn = nullptr;
+    QPushButton *m_selectApkFileBtn = nullptr;
+    QPushButton *m_batchInstallBtn = nullptr;
+    QLineEdit *m_apkFileEdit = nullptr;
+    QProgressBar *m_installProgress = nullptr;
+    QLabel *m_installStatusLabel = nullptr;
+    BatchInstaller *m_batchInstaller = nullptr;
+    PortFixer *m_portFixer = nullptr;
+    QStringList m_pendingFixSerials; // 待逐台修正端口的 serial 队列（多选时依次处理）
 };
 
 #endif // DIALOG_H

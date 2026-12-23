@@ -198,6 +198,39 @@ set(QC_GROUP_CONTROLLER
 )
 source_group(groupcontroller FILES ${QC_GROUP_CONTROLLER})
 
+# device manager (wireless device management core logic)
+set(QC_DEVICE_MANAGE
+    devicemanage/devicemanager.h
+    devicemanage/devicemanager.cpp
+)
+source_group(devicemanage FILES ${QC_DEVICE_MANAGE})
+
+# cli (command line engine: devices/connect/install/fix-port/help)
+set(QC_CLI_SOURCES
+    cli/cliengine.h
+    cli/cliengine.cpp
+    cli/portfixer.h
+    cli/portfixer.cpp
+)
+source_group(cli FILES ${QC_CLI_SOURCES})
+
+# batch install (multi-device apk installer)
+set(QC_BATCHINSTALL_SOURCES
+    batchinstall/batchinstaller.h
+    batchinstall/batchinstaller.cpp
+)
+source_group(batchinstall FILES ${QC_BATCHINSTALL_SOURCES})
+
+# mcp (in-process stdio JSON-RPC server for `QtScrcpy mcp`;
+# the standalone QtScrcpyMcp executable is built by add_subdirectory(mcp))
+set(QC_MCP_SOURCES
+    mcp/mcp_server.h
+    mcp/mcp_server.cpp
+    mcp/mcp_tools.h
+    mcp/mcp_tools.cpp
+)
+source_group(mcp FILES ${QC_MCP_SOURCES})
+
 # util
 set(QC_UTIL_SOURCES
     util/config.h
@@ -253,7 +286,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
         VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
         VERSION_MINOR=${PROJECT_VERSION_MINOR}
         VERSION_PATCH=${PROJECT_VERSION_PATCH}
-        VERSION_RC_STR="${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}"
+        VERSION_RC_STR="${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}"
     )
     set(QC_PLANTFORM_SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/res/${PROJECT_NAME}.rc"
@@ -277,6 +310,10 @@ set(QC_PROJECT_SOURCES
     ${QC_UTIL_SOURCES}
     ${QC_MAIN_SOURCES}
     ${QC_GROUP_CONTROLLER}
+    ${QC_DEVICE_MANAGE}
+    ${QC_CLI_SOURCES}
+    ${QC_BATCHINSTALL_SOURCES}
+    ${QC_MCP_SOURCES}
     ${QC_PLANTFORM_SOURCES}
     ${QC_AUDIO_SOURCES}
 )
@@ -305,6 +342,10 @@ target_include_directories(${PROJECT_NAME} PRIVATE util)
 target_include_directories(${PROJECT_NAME} PRIVATE uibase)
 target_include_directories(${PROJECT_NAME} PRIVATE ui)
 target_include_directories(${PROJECT_NAME} PRIVATE render)
+target_include_directories(${PROJECT_NAME} PRIVATE devicemanage)
+target_include_directories(${PROJECT_NAME} PRIVATE cli)
+target_include_directories(${PROJECT_NAME} PRIVATE batchinstall)
+target_include_directories(${PROJECT_NAME} PRIVATE mcp)
 
 # output dir
 # https://cmake.org/cmake/help/latest/prop_gbl/GENERATOR_IS_MULTI_CONFIG.html
@@ -406,8 +447,18 @@ endif()
 
 add_subdirectory(QtScrcpyCore)
 
+# MCP stdio server（独立可执行文件 QtScrcpyMcp；主程序内 also 以源文件形式
+# 编入 QC_MCP_SOURCES，支持 `QtScrcpy mcp` in-process 模式）
+add_subdirectory(mcp)
+
 # Qt
 target_link_libraries(${PROJECT_NAME} PRIVATE
     ${LINK_LIBS}
     QtScrcpyCore
 )
+
+# winutils.cpp 的 DwmSetWindowAttribute 需要 dwmapi：
+# MSVC 侧由 #pragma comment(lib,"dwmapi") 处理，MinGW 侧在此显式链接
+if(WIN32 AND NOT MSVC)
+    target_link_libraries(${PROJECT_NAME} PRIVATE dwmapi)
+endif()

@@ -278,6 +278,55 @@ There are several reasons listed below according to importance (high to low).
 4. I found scrcpy and decided to re-make it with the new technology stack (C++ + Qt + Opengl + FFmpeg).
 
 
+## New Features (this fork)
+
+This fork of QtScrcpy adds four capabilities on top of the upstream project:
+
+### CLI mode
+
+The same binary serves as a command-line tool when invoked with a `cli`
+subcommand (no GUI is started; a `QCoreApplication` is used instead):
+
+```
+QtScrcpy.exe cli devices                      # list adb devices
+QtScrcpy.exe cli connect 192.168.1.10:5555   # connect a wireless device
+QtScrcpy.exe cli install app.apk [serial...]  # install apk (all devices if no serial)
+QtScrcpy.exe cli fix-port 192.168.1.10:5555  # normalize wireless adb port
+QtScrcpy.exe cli help                        # full usage
+```
+
+Global option `--adb <path>` overrides the configured adb executable.
+
+### MCP mode
+
+A Model Context Protocol (MCP) stdio server lets AI clients control devices
+over the JSON-RPC protocol. Two entry points, mutually exclusive with the
+GUI:
+
+- in-process: `QtScrcpy.exe mcp`
+- standalone binary: `QtScrcpyMcp.exe` (built as its own target)
+
+Tools exposed: `list_devices`, `wireless_connect`, `fix_port`,
+`batch_install_apk`, `start_mirroring`, `stop_mirroring`.
+
+### Wireless device management
+
+The GUI gains a "Device Management" tab (in the right-side tab widget):
+
+- Enumerate wireless devices (`adb devices`, filtered to `ip:port` serials)
+- Per-device port normalization: devices that support a fixed adb port run
+  `adb tcpip 5555`; devices that do not get their actually-open port
+  detected (parsed from the serial, confirmed by TCP connect) and recorded
+  in the device port table
+- Multi-select supported; selected devices are fixed one by one in sequence
+
+### Batch APK install
+
+- GUI: select an apk file, multi-select devices, watch per-device progress
+- CLI: `cli install <apk> [serial...]`
+- MCP: `batch_install_apk` tool (`apkPath` + `serials[]`)
+- Concurrent installs are capped (default 2) to avoid wedging adb
+
 ## Build
 All the dependencies are provided and it is easy to compile.
 
@@ -288,7 +337,11 @@ All the dependencies are provided and it is easy to compile.
 2. Clone the project with `git clone --recurse-submodules git@github.com:barry-ran/QtScrcpy.git`
 3. For Windows, open CMakeLists.txt with QtCreator and compile Release
 4. For Linux, directly run `./ci/linux/build_for_linux.sh "Release"`
-Note: compiled artifacts are located at `output/x64/Release`
+   Alternatively, this fork ships ready-made scripts:
+   - Windows (MinGW toolchain via uv-managed cmake + aqtinstall):
+     `bash ci/build_win_mingw.sh` (Qt SDK is auto-downloaded into `.qt/`)
+   - Linux via WSL2: `bash ci/build_linux_wsl.sh` (installs cmake/g++/Qt5)
+   Note: compiled artifacts are located at `output/x64/Release`
 
 #### Arch Linux Users
 1. Install packages: `base-devel cmake qt5-base qt5-multimedia qt5-x11extras` (`qtcreator` is recommended)
