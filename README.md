@@ -76,7 +76,8 @@ curl -X POST http://<host>:28080/connect -d '{"address": "192.168.5.132"}'
 ```
 
 Responses are JSON with CORS enabled; no auth — do not expose to the public
-internet.
+internet. Calling guide (deployed instance, examples in curl/Python/JS/PowerShell,
+troubleshooting): [docs/HTTP_API.md](docs/HTTP_API.md)
 
 Full interface reference (all CLI commands, MCP tools, HTTP routes with
 parameters and return values, client config): [docs/MCP_API.md](docs/MCP_API.md)

@@ -75,7 +75,8 @@ curl -X POST http://<host>:28080/fix-port -d '{"ip": "192.168.5.132"}'
 curl -X POST http://<host>:28080/connect -d '{"address": "192.168.5.132"}'
 ```
 
-响应均为 JSON，带 CORS 头；无鉴权，请勿暴露到公网。
+响应均为 JSON，带 CORS 头；无鉴权，请勿暴露到公网。调用文档（部署实例、
+curl/Python/JS/PowerShell 示例、典型场景与排错）：[docs/HTTP_API.md](docs/HTTP_API.md)
 
 完整接口文档（CLI 全部命令、MCP 工具、HTTP 路由参数与返回值、客户端接入配置）：
 [docs/MCP_API.md](docs/MCP_API.md)

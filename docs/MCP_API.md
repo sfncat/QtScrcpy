@@ -222,6 +222,8 @@ QtScrcpy http --adb /usr/bin/adb # 覆盖 adb 路径
 - 响应均为 `application/json`，带 `Access-Control-Allow-Origin: *`（浏览器可直接调用）
 - `Connection: close`，一请求一连接
 - 无鉴权，请勿暴露到公网
+- 面向调用方的实用指南（部署实例地址、多语言示例、典型场景、排错）见
+  [HTTP_API.md](HTTP_API.md)
 
 ### 路由
 
